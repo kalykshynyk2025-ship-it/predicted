@@ -1,31 +1,37 @@
 import { CheckCircle2, ClipboardList, ShieldAlert, TrendingUp } from 'lucide-react';
-import { DATASET, formatDec3, formatInt, formatPercent } from '../lib/predictor';
+import { formatDec3, formatInt, formatPercent } from '../lib/predictor';
+import type { ValidationSummary } from '../types/launch';
 
-export function ModelAndPilotView() {
+interface ModelAndPilotViewProps {
+  validation: ValidationSummary;
+  activeRowCount: number;
+}
+
+export function ModelAndPilotView({ validation, activeRowCount }: ModelAndPilotViewProps) {
   const approaches = [
-    { name: 'Общая доля (базовый ориентир)', key: 'global' as const, data: DATASET.metrics.global },
-    { name: 'Категория (сглаженная)', key: 'category' as const, data: DATASET.metrics.category },
-    { name: 'Логистическая регрессия (ML)', key: 'model' as const, data: DATASET.metrics.model },
+    { name: 'Общая доля (базовый ориентир)', key: 'global' as const, data: validation.global },
+    { name: 'Категория (сглаженная)', key: 'category' as const, data: validation.category },
+    { name: 'Логистическая регрессия (ML)', key: 'model' as const, data: validation.model },
   ];
 
   const prePilotChecklist = [
     'Дата последней продажи или бинарный признак попадания в основной ассортимент после 90-го дня; единое бизнес-правило успеха (North Star Metric).',
     'Плановые цена полки, себестоимость с НДС, количество торговых точек, регионы и магазинодни (доступность на полке), зафиксированные до даты запуска.',
     'Исторические снимки категорий и товарных групп на дату формирования ТЗ; правила исключения служебных, сезонных и разовых SKU.',
-    'Многолетняя история запусков для оценки сезонности (в текущей выборке 2026 года осень представлена 1 зрелым SKU) и журнал отклонённых на этапе ТЗ идей.',
+    'Многолетняя история запусков для оценки сезонности и журнал отклонённых на этапе ТЗ идей.',
   ];
 
   const pilotPhases = [
     {
       phase: 'Этап 1 · Теневое тестирование',
       duration: '4–6 недель',
-      scope: 'Все новые ТЗ записываются в систему с фиксацией пре-лонч параметров и оценки модели без влияния на решения менеджеров.',
+      scope: 'Все новые ТЗ записываются в систему ВКУСЛАБ с фиксацией пре-лонч параметров и оценки модели без влияния на решения менеджеров.',
       goal: 'Проверить отсутствие утечки данных, долю отказов модели от оценки и стабильность калибровки на новых когортах.',
     },
     {
       phase: 'Этап 2 · Контролируемый пилот',
       duration: '90+ дней наблюдения',
-      scope: 'Сравнение сопоставимых групп менеджеров / запусков, использующих «Предсказатель» при подготовке ТЗ, с контрольной группой.',
+      scope: 'Сравнение сопоставимых групп менеджеров / запусков, использующих ВКУСЛАБ при подготовке ТЗ, с контрольной группой.',
       goal: 'Оценить реальный прирост доли SKU в основном ассортименте (>90 дней), чистую маржу, структуру ABC и сокращение времени подготовки ТЗ.',
     },
   ];
@@ -36,12 +42,12 @@ export function ModelAndPilotView() {
         <div className="border border-neutral-200 bg-white p-5">
           <div className="flex items-center gap-2 text-base font-semibold text-neutral-900">
             <ShieldAlert className="h-4 w-4 text-teal-700" />
-            Модель данных и пре-лонч ограничения
+            Модель данных ВКУСЛАБ и пре-лонч ограничения
           </div>
           <p className="mt-2 text-xs leading-relaxed text-neutral-700">
-            В основе MVP — логистическая регрессия с one-hot кодированием признаков, известных до запуска на этапе
-            подготовки ТЗ: товарной категории, группы и направления. Пост-фактум показатели продаж, рейтинги и отзывы
-            строго исключены из входа модели.
+            В основе платформы — модель с кодированием признаков, известных до запуска на этапе подготовки ТЗ:
+            товарной категории, группы и направления. Пост-фактум показатели продаж, рейтинги и отзывы строго
+            исключены из входа модели.
           </p>
           <div className="mt-4 border border-neutral-200 bg-neutral-50/70 p-3.5 text-xs">
             <div className="font-semibold text-neutral-900">Текущая прокси-цель (таргет MVP)</div>
@@ -61,39 +67,39 @@ export function ModelAndPilotView() {
             Дизайн хронологической проверки
           </div>
           <p className="mt-2 text-xs leading-relaxed text-neutral-700">
-            Разделение выполнено строго по времени без перемешивания будущих и прошлых товаров.
+            Разделение выполнено по времени без перемешивания будущих и прошлых SKU ({validation.splitLabel}).
           </p>
           <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
             <div className="border border-neutral-200 bg-neutral-50/70 p-3">
               <div className="text-[11px] text-neutral-500">Train (обучение)</div>
               <div className="mt-1 font-mono text-lg font-bold text-neutral-900 tabular-nums">
-                {formatInt(DATASET.train)}
+                {formatInt(validation.trainCount)}
               </div>
-              <div className="text-[10px] text-neutral-500">90 дн. &lt; 01.07.2026</div>
+              <div className="text-[10px] text-neutral-500">исторический срез</div>
             </div>
             <div className="border border-neutral-200 bg-neutral-50/70 p-3">
               <div className="text-[11px] text-neutral-500">Test (отложенная)</div>
               <div className="mt-1 font-mono text-lg font-bold text-neutral-900 tabular-nums">
-                {formatInt(DATASET.test)}
+                {formatInt(validation.testCount)}
               </div>
-              <div className="text-[10px] text-neutral-500">с 01.07.2026</div>
+              <div className="text-[10px] text-neutral-500">проверочная когорта</div>
             </div>
             <div className="border border-neutral-200 bg-neutral-50/70 p-3">
               <div className="text-[11px] text-neutral-500">Тест: есть прирост</div>
               <div className="mt-1 font-mono text-lg font-bold text-emerald-700 tabular-nums">
-                {formatInt(DATASET.test_pos)}
+                {formatInt(validation.testPos)}
               </div>
               <div className="font-mono text-[10px] text-neutral-500 tabular-nums">
-                {formatPercent(DATASET.test_pos / DATASET.test)}
+                {formatPercent(validation.testCount > 0 ? validation.testPos / validation.testCount : 0)}
               </div>
             </div>
-            <div className="border border-neutral-200 bg-neutral-50/70 p-3">
+            <div className="border border-neutral-200 bg-white p-3">
               <div className="text-[11px] text-neutral-500">Тест: без прироста</div>
               <div className="mt-1 font-mono text-lg font-bold text-amber-800 tabular-nums">
-                {formatInt(DATASET.test_neg)}
+                {formatInt(validation.testNeg)}
               </div>
               <div className="font-mono text-[10px] text-neutral-500 tabular-nums">
-                {formatPercent(DATASET.test_neg / DATASET.test)}
+                {formatPercent(validation.testCount > 0 ? validation.testNeg / validation.testCount : 0)}
               </div>
             </div>
           </div>
@@ -101,10 +107,12 @@ export function ModelAndPilotView() {
       </div>
 
       <div className="border border-neutral-200 bg-white p-5">
-        <h2 className="text-base font-semibold text-neutral-900">Сравнение подходов на отложенной когорте (n=259)</h2>
+        <h2 className="text-base font-semibold text-neutral-900">
+          Сравнение подходов на отложенной когорте (n={formatInt(validation.testCount)})
+        </h2>
         <p className="mt-0.5 text-xs text-neutral-500">
-          Для интерактивной оценки в интерфейсе модель переобучена на всех 2 064 зрелых SKU; метрики ниже относятся
-          исключительно к независимой отложенной проверке.
+          Для интерактивной оценки в интерфейсе модель обучена на активной базе ({formatInt(activeRowCount)} зрелых
+          SKU); показатели качества ниже рассчитаны строго на отложенной тестовой когорте.
         </p>
 
         <div className="mt-4 overflow-x-auto">
@@ -170,11 +178,6 @@ export function ModelAndPilotView() {
             );
           })}
         </div>
-
-        <p className="mt-3 text-xs text-neutral-600">
-          Прирост ROC-AUC логистической регрессии относительно сглаженной доли категории невелик (0,938 против 0,936),
-          поэтому модель требует повторной валидации на последующих когортах и независимой калибровки вероятностей.
-        </p>
       </div>
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">

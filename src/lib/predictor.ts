@@ -2,6 +2,7 @@ import rawDataset from '../data/launchDataset.json';
 import type {
   AbcTier,
   AnalogSku,
+  DatasetFunnelStats,
   DictionaryField,
   EvaluationResult,
   FactorContribution,
@@ -10,10 +11,19 @@ import type {
   ModelCoefficients,
   RiskItem,
   SkuRecord,
+  ValidationMetric,
+  ValidationSummary,
 } from '../types/launch';
 
 export const DATASET = rawDataset as unknown as LaunchDataset;
 export const DEFAULT_SKU_ROWS: SkuRecord[] = DATASET.rows;
+
+export const DEFAULT_FUNNEL_STATS: DatasetFunnelStats = {
+  totalUploaded: 10909,
+  startedSales: 4032,
+  matureClosed: DEFAULT_SKU_ROWS.length,
+  positiveGrowth: DEFAULT_SKU_ROWS.filter((r) => r.target === 1).length,
+};
 
 const intFormatter = new Intl.NumberFormat('ru-RU', {
   maximumFractionDigits: 0,
@@ -116,13 +126,13 @@ export function getWaysForSelection(
 }
 
 export function buildEmpiricalCoefficients(rows: SkuRecord[]): ModelCoefficients {
-  if (rows.length === 0) return DATASET.coef;
-  const globalRate = Math.min(0.98, Math.max(0.02, mean(rows.map((r) => r.target)) ?? 0.748));
+  if (rows.length === 0) return { cat: {}, group: {}, way: {}, intercept: 0 };
+  const globalRate = Math.min(0.98, Math.max(0.02, mean(rows.map((r) => r.target)) ?? 0.5));
   const intercept = Math.log(globalRate / (1 - globalRate));
 
-  const smoothedDelta = (subset: SkuRecord[]) => {
+  const smoothedDelta = (subset: SkuRecord[], priorStrength = 5) => {
     const pos = subset.reduce((s, r) => s + r.target, 0);
-    const smoothed = (pos + 5 * globalRate) / (subset.length + 5);
+    const smoothed = (pos + priorStrength * globalRate) / (subset.length + priorStrength);
     const clipped = Math.min(0.98, Math.max(0.02, smoothed));
     return Math.log(clipped / (1 - clipped)) - intercept;
   };
@@ -134,7 +144,7 @@ export function buildEmpiricalCoefficients(rows: SkuRecord[]): ModelCoefficients
 
   const group: Record<string, number> = {};
   for (const g of uniqueSorted(rows.map((r) => r.group))) {
-    group[g] = smoothedDelta(rows.filter((r) => r.group === g)) * 0.55;
+    group[g] = smoothedDelta(rows.filter((r) => r.group === g)) * 0.6;
   }
 
   const way: Record<string, number> = {};
@@ -143,6 +153,169 @@ export function buildEmpiricalCoefficients(rows: SkuRecord[]): ModelCoefficients
   }
 
   return { cat, group, way, intercept };
+}
+
+function computeBinaryMetrics(yTrue: number[], probs: number[]): ValidationMetric {
+  const n = yTrue.length;
+  if (n === 0) {
+    return {
+      auc: 0.5,
+      ap: 0,
+      brier: 0,
+      accuracy: 0,
+      precision: 0,
+      recall: 0,
+      f1: 0,
+      confusion: [
+        [0, 0],
+        [0, 0],
+      ],
+    };
+  }
+
+  let tn = 0;
+  let fp = 0;
+  let fn = 0;
+  let tp = 0;
+  let brierSum = 0;
+
+  for (let i = 0; i < n; i += 1) {
+    const y = yTrue[i];
+    const p = Math.min(1, Math.max(0, probs[i]));
+    brierSum += (p - y) * (p - y);
+    const pred = p >= 0.5 ? 1 : 0;
+    if (y === 1 && pred === 1) tp += 1;
+    else if (y === 0 && pred === 1) fp += 1;
+    else if (y === 1 && pred === 0) fn += 1;
+    else tn += 1;
+  }
+
+  const totalPos = tp + fn;
+  const totalNeg = tn + fp;
+
+  // ROC-AUC and AP via sorted scores
+  const indexed = probs.map((p, i) => ({ p, y: yTrue[i] })).sort((a, b) => b.p - a.p);
+
+  let auc = 0.5;
+  let ap = totalPos > 0 ? totalPos / n : 0;
+
+  if (totalPos > 0 && totalNeg > 0) {
+    let cumTp = 0;
+    let cumFp = 0;
+    let prevTpr = 0;
+    let prevFpr = 0;
+    let aucAccum = 0;
+    let apAccum = 0;
+
+    let i = 0;
+    while (i < indexed.length) {
+      let j = i;
+      while (j < indexed.length && indexed[j].p === indexed[i].p) {
+        if (indexed[j].y === 1) cumTp += 1;
+        else cumFp += 1;
+        j += 1;
+      }
+      const tpr = cumTp / totalPos;
+      const fpr = cumFp / totalNeg;
+      aucAccum += ((fpr - prevFpr) * (tpr + prevTpr)) / 2;
+
+      const deltaTp = tpr - prevTpr;
+      const precAtCut = cumTp / (cumTp + cumFp);
+      apAccum += deltaTp * precAtCut;
+
+      prevTpr = tpr;
+      prevFpr = fpr;
+      i = j;
+    }
+    auc = aucAccum;
+    ap = apAccum;
+  }
+
+  const accuracy = (tp + tn) / n;
+  const precision = tp + fp > 0 ? tp / (tp + fp) : 0;
+  const recall = tp + fn > 0 ? tp / (tp + fn) : 0;
+  const f1 = precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : 0;
+
+  return {
+    auc,
+    ap,
+    brier: brierSum / n,
+    accuracy,
+    precision,
+    recall,
+    f1,
+    confusion: [
+      [tn, fp],
+      [fn, tp],
+    ],
+  };
+}
+
+export function computeChronologicalValidation(
+  rows: SkuRecord[],
+  isBuiltinBaseline: boolean
+): ValidationSummary {
+  if (isBuiltinBaseline) {
+    return {
+      trainCount: DATASET.train,
+      testCount: DATASET.test,
+      testPos: DATASET.test_pos,
+      testNeg: DATASET.test_neg,
+      splitLabel: 'Train: 90 дн. < 01.07.2026 · Test: с 01.07.2026',
+      global: DATASET.metrics.global,
+      category: DATASET.metrics.category,
+      model: DATASET.metrics.model,
+      isBuiltinBaseline: true,
+    };
+  }
+
+  const sorted = [...rows].sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
+  const splitIdx = Math.max(1, Math.floor(sorted.length * 0.7));
+  const trainRows = sorted.slice(0, splitIdx);
+  const testRows = sorted.slice(splitIdx);
+
+  const testY = testRows.map((r) => r.target);
+  const trainGlobalRate = Math.min(0.98, Math.max(0.02, mean(trainRows.map((r) => r.target)) ?? 0.5));
+  const trainCoef = buildEmpiricalCoefficients(trainRows);
+
+  const catCounts = new Map<string, { pos: number; total: number }>();
+  for (const r of trainRows) {
+    const entry = catCounts.get(r.category) || { pos: 0, total: 0 };
+    entry.total += 1;
+    entry.pos += r.target;
+    catCounts.set(r.category, entry);
+  }
+
+  const globalProbs = testRows.map(() => trainGlobalRate);
+  const catProbs = testRows.map((r) => {
+    const entry = catCounts.get(r.category);
+    if (!entry) return trainGlobalRate;
+    return (entry.pos + 5 * trainGlobalRate) / (entry.total + 5);
+  });
+  const modelProbs = testRows.map((r) => {
+    const z =
+      trainCoef.intercept +
+      (trainCoef.cat[r.category] || 0) +
+      (trainCoef.group[r.group] || 0) +
+      (trainCoef.way[r.way] || 0);
+    return 1 / (1 + Math.exp(-z));
+  });
+
+  const testPos = testY.filter((v) => v === 1).length;
+  const testNeg = testY.length - testPos;
+  const splitDate = testRows[0]?.date || 'хронологический срез';
+
+  return {
+    trainCount: trainRows.length,
+    testCount: testRows.length,
+    testPos,
+    testNeg,
+    splitLabel: `Train: первые 70% (${trainRows.length}) · Test: от ${splitDate} (${testRows.length})`,
+    global: computeBinaryMetrics(testY, globalProbs),
+    category: computeBinaryMetrics(testY, catProbs),
+    model: computeBinaryMetrics(testY, modelProbs),
+    isBuiltinBaseline: false,
+  };
 }
 
 function tokenize(text: string): Set<string> {
@@ -174,7 +347,9 @@ export function evaluateLaunch(
     const analogs: AnalogSku[] = (refRows.length > 0 ? refRows : rows)
       .map((r) => ({
         ...r,
-        sim: jaccardSimilarity(`${input.name} ${input.conceptNote}`, r.name) + (r.category === input.referenceCategory ? 0.5 : 0),
+        sim:
+          jaccardSimilarity(`${input.name} ${input.conceptNote}`, r.name) +
+          (r.category === input.referenceCategory ? 0.5 : 0),
       }))
       .filter((r) => r.sim > 0 || refRows.length > 0)
       .sort((a, b) => b.sim - a.sim || b.revenue - a.revenue)
@@ -203,7 +378,7 @@ export function evaluateLaunch(
         severity: 'warn',
         title: 'Принципиально новый продукт — прямой истории нет',
         detail:
-          'Согласно ограничению кейса, ML-модель не вычисляет вероятность успеха, если продукт открывает новую нишу без прямых аналогов.',
+          'Согласно ограничению модели, ВКУСЛАБ не рассчитывает вероятность успеха, если продукт открывает новую нишу без прямых аналогов в базе.',
       },
       {
         severity: 'info',
@@ -223,11 +398,19 @@ export function evaluateLaunch(
       });
     }
 
-    if (refRows.length > 0 && input.price > 0 && priceQ1 !== null && priceQ3 !== null && (input.price < priceQ1 || input.price > priceQ3)) {
+    if (
+      refRows.length > 0 &&
+      input.price > 0 &&
+      priceQ1 !== null &&
+      priceQ3 !== null &&
+      (input.price < priceQ1 || input.price > priceQ3)
+    ) {
       risks.push({
         severity: 'warn',
         title: 'Цена вне диапазона выбранного ценового ориентира',
-        detail: `Задано ${formatRubles(input.price)} при IQR ориентира «${input.referenceCategory}» ${formatInt(priceQ1)}–${formatInt(priceQ3)} ₽.`,
+        detail: `Задано ${formatRubles(input.price)} при IQR ориентира «${input.referenceCategory}» ${formatInt(
+          priceQ1
+        )}–${formatInt(priceQ3)} ₽.`,
       });
     }
 
@@ -311,7 +494,7 @@ export function evaluateLaunch(
           severity: 'warn',
           title: 'Отсутствует сопоставимая история',
           detail:
-            'Для выбранной категории нет зрелых исторических SKU. Модель отказывается от оценки согласно ограничению кейса.',
+            'Для выбранной категории нет зрелых исторических SKU. Модель отказывается от оценки.',
         },
         {
           severity: 'info',
@@ -364,7 +547,10 @@ export function evaluateLaunch(
   const analogs: AnalogSku[] = categoryRows
     .map((r) => ({
       ...r,
-      sim: 3 * Number(r.group === input.group) + 1 * Number(r.way === input.way) + jaccardSimilarity(`${input.name} ${input.conceptNote}`, r.name),
+      sim:
+        3 * Number(r.group === input.group) +
+        1 * Number(r.way === input.way) +
+        jaccardSimilarity(`${input.name} ${input.conceptNote}`, r.name),
     }))
     .sort((a, b) => b.sim - a.sim || a.id - b.id)
     .slice(0, 8);
@@ -408,12 +594,12 @@ export function evaluateLaunch(
   risks.push({
     severity: 'info',
     title: 'Отсутствует региональная разбивка и доступность на полке',
-    detail: 'В данных нет плановой географии до запуска, магазинодней и фактов out-of-stock.',
+    detail: 'В таблице выгрузки нет плановой географии до запуска, магазинодней и фактов out-of-stock.',
   });
   risks.push({
     severity: 'info',
     title: 'Сезонность не включена в ML-коэффициенты',
-    detail: 'По полю establishment_season в базовой выборке осень представлена одним SKU (n=1), многолетней истории нет.',
+    detail: 'В исторической базе отсутствуют многолетние сезонные циклы для оценки устойчивости по сезонам.',
   });
 
   const factors: FactorContribution[] = adequate
@@ -526,13 +712,13 @@ export const DATA_DICTIONARY: DictionaryField[] = [
     field: 'first_sale_dt',
     description: 'Дата первой продажи SKU; от неё отсчитываются окна 30/60/90 дней',
     preLaunch: false,
-    note: 'Факт старта продаж (в зрелой выборке 4 032 из 10 909 карточек).',
+    note: 'Факт старта продаж.',
   },
   {
     field: 'window_30_closed / window_60_closed / window_90_closed',
     description: 'Окно закрыто, если первая продажа + N дней уже не позже даты выгрузки',
     preLaunch: false,
-    note: 'База анализа модели: window_90_closed = true (2 064 SKU).',
+    note: 'База анализа модели: window_90_closed = true.',
   },
   {
     field: 'revenue_30 / revenue_60 / revenue_90',
@@ -568,7 +754,7 @@ export const DATA_DICTIONARY: DictionaryField[] = [
     field: 'margin_rate_30 / 60 / 90',
     description: 'Относительная маржинальность: валовая маржа / выручка окна',
     preLaunch: false,
-    note: 'Пусто при нулевой выручке; медиана зрелой выборки 46,6%.',
+    note: 'Пусто при нулевой выручке.',
   },
   {
     field: 'rating_avg / rating_cnt / review_cnt (30/60/90)',

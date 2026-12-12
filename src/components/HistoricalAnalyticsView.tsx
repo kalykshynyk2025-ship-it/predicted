@@ -9,10 +9,11 @@ import {
   getCategorySummaries,
   median,
 } from '../lib/predictor';
-import type { AbcTier, SkuRecord } from '../types/launch';
+import type { AbcTier, DatasetFunnelStats, SkuRecord } from '../types/launch';
 
 interface HistoricalAnalyticsViewProps {
   rows: SkuRecord[];
+  funnel: DatasetFunnelStats;
   isCustomDataset: boolean;
   onSelectCategoryForEstimate: (category: string) => void;
 }
@@ -22,6 +23,7 @@ type DictFilter = 'all' | 'pre' | 'post';
 
 export function HistoricalAnalyticsView({
   rows,
+  funnel,
   isCustomDataset,
   onSelectCategoryForEstimate,
 }: HistoricalAnalyticsViewProps) {
@@ -93,25 +95,28 @@ export function HistoricalAnalyticsView({
     return DATA_DICTIONARY;
   }, [dictFilter]);
 
+  const startedRatio = funnel.totalUploaded > 0 ? funnel.startedSales / funnel.totalUploaded : 0;
+  const growthRatio = rows.length > 0 ? totals.targetCount / rows.length : 0;
+
   return (
     <div className="space-y-5">
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <div className="border border-neutral-200 bg-white p-4">
           <div className="text-xs font-medium text-neutral-500">Заведённые SKU</div>
           <div className="mt-1 font-mono text-2xl font-bold text-neutral-900 tabular-nums">
-            {isCustomDataset ? formatInt(rows.length) : '10 909'}
+            {formatInt(funnel.totalUploaded)}
           </div>
           <div className="mt-1 text-xs text-neutral-500">
-            {isCustomDataset ? 'Пользовательская таблица' : 'Полная выгрузка (вкл. служебные позиции)'}
+            {isCustomDataset ? 'Загружено из файлов пользователя' : 'Полная выгрузка novelty_launch_2026'}
           </div>
         </div>
         <div className="border border-neutral-200 bg-white p-4">
           <div className="text-xs font-medium text-neutral-500">Начались продажи</div>
           <div className="mt-1 font-mono text-2xl font-bold text-neutral-900 tabular-nums">
-            {isCustomDataset ? formatInt(rows.length) : '4 032'}
+            {formatInt(funnel.startedSales)}
           </div>
           <div className="mt-1 font-mono text-xs text-neutral-500 tabular-nums">
-            {isCustomDataset ? '100% загруженной выборки' : '37,0% от заведённых SKU'}
+            {formatPercent(startedRatio)} от заведённых SKU
           </div>
         </div>
         <div className="border border-neutral-200 bg-white p-4">
@@ -124,7 +129,7 @@ export function HistoricalAnalyticsView({
         <div className="border border-neutral-200 bg-white p-4">
           <div className="text-xs font-medium text-neutral-500">Прирост на 61–90-й день</div>
           <div className="mt-1 font-mono text-2xl font-bold text-teal-800 tabular-nums">
-            {formatPercent(rows.length > 0 ? totals.targetCount / rows.length : 0)}
+            {formatPercent(growthRatio)}
           </div>
           <div className="mt-1 font-mono text-xs text-neutral-500 tabular-nums">
             {formatInt(totals.targetCount)} / {formatInt(rows.length)} (прокси, не NSM)

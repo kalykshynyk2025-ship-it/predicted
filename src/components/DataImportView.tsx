@@ -3,10 +3,13 @@ import {
   AlertTriangle,
   ArrowUpRight,
   CheckCircle2,
+  Database,
   Download,
   FileSpreadsheet,
+  GitMerge,
   Link2,
   RotateCcw,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import {
@@ -19,42 +22,75 @@ import {
 } from '../lib/predictor';
 import {
   autoDetectMapping,
-  buildHistoricalRecordsFromTable,
   buildNewProductIdeasFromTable,
   downloadNewProductsTemplate,
-  fetchGoogleSheetTable,
-  parseSpreadsheetFile,
+  extractFunnelAndHistoricalRecords,
+  fetchGoogleSheetEntry,
+  mergeHistoricalRecords,
+  parseMultipleSpreadsheetFiles,
   type CanonicalColumnKey,
   type ColumnMapping,
-  type ParsedSheetTable,
+  type ParsedWorkbookEntry,
 } from '../lib/tableParser';
-import type { DatasetSourceInfo, LaunchInput, ModelCoefficients, SkuRecord } from '../types/launch';
+import type {
+  DatasetFunnelStats,
+  DatasetSourceInfo,
+  InferredColumnType,
+  LaunchInput,
+  ModelCoefficients,
+  SkuRecord,
+} from '../types/launch';
 
 interface DataImportViewProps {
   activeRows: SkuRecord[];
+  activeFunnel: DatasetFunnelStats;
   activeCoef: ModelCoefficients;
   sourceInfo: DatasetSourceInfo;
-  onReplaceHistoricalDataset: (rows: SkuRecord[], info: DatasetSourceInfo) => void;
+  onReplaceHistoricalDataset: (
+    rows: SkuRecord[],
+    funnel: DatasetFunnelStats,
+    info: DatasetSourceInfo
+  ) => void;
   onResetDataset: () => void;
   onOpenNewProductInEvaluator: (idea: LaunchInput) => void;
 }
 
+const TYPE_LABELS: Record<InferredColumnType, string> = {
+  number: 'Число',
+  date: 'Дата',
+  boolean: 'Логический',
+  string: 'Текст',
+  empty: 'Пусто',
+};
+
 const MAPPING_LABELS: Array<{ key: CanonicalColumnKey; label: string }> = [
-  { key: 'name', label: 'Название новинки' },
-  { key: 'category', label: 'Категория' },
+  { key: 'id', label: 'ID / Артикул SKU' },
+  { key: 'name', label: 'Название товара' },
+  { key: 'category', label: 'Товарная категория' },
   { key: 'group', label: 'Товарная группа' },
   { key: 'way', label: 'Направление / путь' },
-  { key: 'stores', label: 'Точек (план / факт)' },
-  { key: 'price', label: 'Цена, ₽' },
-  { key: 'season', label: 'Сезон' },
-  { key: 'geo', label: 'География' },
-  { key: 'revenue', label: 'Выручка 90 дн. (для базы)' },
-  { key: 'margin', label: 'Маржа 90 дн. (для базы)' },
+  { key: 'firstSaleDate', label: 'Дата первой продажи (first_sale_dt)' },
+  { key: 'window90Closed', label: 'Окно 90 дн. закрыто' },
+  { key: 'r30', label: 'Выручка 30 дн.' },
+  { key: 'r60', label: 'Выручка 60 дн.' },
+  { key: 'revenue', label: 'Выручка 90 дн.' },
+  { key: 'qty60', label: 'Количество 60 дн.' },
+  { key: 'qty90', label: 'Количество 90 дн.' },
+  { key: 'margin', label: 'Валовая маржа 90 дн.' },
+  { key: 'rate', label: 'Доля маржи (%)' },
+  { key: 'stores', label: 'Торговых точек' },
+  { key: 'price', label: 'Цена продажи / полки, ₽' },
+  { key: 'rating', label: 'Рейтинг' },
+  { key: 'reviews', label: 'Отзывы' },
+  { key: 'abc', label: 'ABC класс' },
   { key: 'target', label: 'Прирост 61–90 (0/1)' },
+  { key: 'season', label: 'Сезон заведения' },
+  { key: 'geo', label: 'География (для ТЗ)' },
 ];
 
 export function DataImportView({
   activeRows,
+  activeFunnel,
   activeCoef,
   sourceInfo,
   onReplaceHistoricalDataset,
@@ -63,30 +99,47 @@ export function DataImportView({
 }: DataImportViewProps) {
   const [gsheetUrl, setGsheetUrl] = useState('');
   const [loading, setLoading] = useState(false);
+  const [isDragOver, setIsDragOver] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const [parsedTable, setParsedTable] = useState<ParsedSheetTable | null>(null);
-  const [pendingSourceLabel, setPendingSourceLabel] = useState('');
-  const [pendingSourceType, setPendingSourceType] = useState<'file' | 'gsheet'>('file');
+  const [entries, setEntries] = useState<ParsedWorkbookEntry[]>([]);
+  const [activeEntryId, setActiveEntryId] = useState<string | null>(null);
   const [mapping, setMapping] = useState<ColumnMapping>({});
   const [evaluatedIdeas, setEvaluatedIdeas] = useState<LaunchInput[] | null>(null);
 
   const existingCategories = useMemo(() => getCategories(activeRows), [activeRows]);
 
-  const handleFileUpload = async (file: File | undefined) => {
-    if (!file) return;
+  const activeEntry = useMemo(
+    () => entries.find((e) => e.id === activeEntryId) || entries[0] || null,
+    [entries, activeEntryId]
+  );
+
+  const activeSheet = useMemo(() => {
+    if (!activeEntry) return null;
+    return (
+      activeEntry.sheets.find((s) => s.sheetName === activeEntry.selectedSheetName) ||
+      activeEntry.sheets[0] ||
+      null
+    );
+  }, [activeEntry]);
+
+  const handleFilesSelected = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
     setLoading(true);
     setError(null);
     setStatusMsg(null);
     setEvaluatedIdeas(null);
     try {
-      const table = await parseSpreadsheetFile(file);
-      setParsedTable(table);
-      setPendingSourceLabel(file.name);
-      setPendingSourceType('file');
-      setMapping(autoDetectMapping(table.headers));
+      const parsedEntries = await parseMultipleSpreadsheetFiles(Array.from(fileList));
+      setEntries((prev) => [...prev, ...parsedEntries]);
+      const first = parsedEntries[0];
+      setActiveEntryId(first.id);
+      setMapping(autoDetectMapping(first.sheets[0].headers));
+      setStatusMsg(
+        `Считано файлов: ${parsedEntries.length}. Проверьте листы, типы столбцов и сопоставление с моделью ВКУСЛАБ.`
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Не удалось прочитать файл таблицы.');
+      setError(err instanceof Error ? err.message : 'Не удалось прочитать выбранные файлы.');
     } finally {
       setLoading(false);
     }
@@ -100,11 +153,11 @@ export function DataImportView({
     setStatusMsg(null);
     setEvaluatedIdeas(null);
     try {
-      const table = await fetchGoogleSheetTable(gsheetUrl);
-      setParsedTable(table);
-      setPendingSourceLabel('Google Таблица (ссылка)');
-      setPendingSourceType('gsheet');
-      setMapping(autoDetectMapping(table.headers));
+      const entry = await fetchGoogleSheetEntry(gsheetUrl);
+      setEntries((prev) => [...prev, entry]);
+      setActiveEntryId(entry.id);
+      setMapping(autoDetectMapping(entry.sheets[0].headers));
+      setGsheetUrl('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ошибка загрузки Google Таблицы.');
     } finally {
@@ -112,40 +165,141 @@ export function DataImportView({
     }
   };
 
-  const handleEvaluateAsIdeas = () => {
-    if (!parsedTable) return;
-    const ideas = buildNewProductIdeasFromTable(parsedTable.rows, mapping, existingCategories);
-    setEvaluatedIdeas(ideas);
-    setStatusMsg(`Оценено ${ideas.length} придуманных новинок из таблицы относительно активной базы (${activeRows.length} SKU).`);
+  const handleSheetChange = (entryId: string, sheetName: string) => {
+    setEntries((prev) =>
+      prev.map((ent) => (ent.id === entryId ? { ...ent, selectedSheetName: sheetName } : ent))
+    );
+    const targetEntry = entries.find((e) => e.id === entryId);
+    const nextSheet = targetEntry?.sheets.find((s) => s.sheetName === sheetName);
+    if (nextSheet) {
+      setMapping(autoDetectMapping(nextSheet.headers));
+    }
   };
 
-  const handleApplyAsHistory = () => {
-    if (!parsedTable) return;
-    const records = buildHistoricalRecordsFromTable(parsedTable.rows, mapping);
+  const handleRemoveEntry = (entryId: string) => {
+    setEntries((prev) => {
+      const next = prev.filter((e) => e.id !== entryId);
+      if (activeEntryId === entryId) {
+        const fallback = next[0] || null;
+        setActiveEntryId(fallback?.id || null);
+        if (fallback) {
+          const sh = fallback.sheets.find((s) => s.sheetName === fallback.selectedSheetName) || fallback.sheets[0];
+          if (sh) setMapping(autoDetectMapping(sh.headers));
+        }
+      }
+      return next;
+    });
+  };
+
+  const collectQueuedRecords = () => {
+    const allRecords: SkuRecord[] = [];
+    const combinedFunnel: DatasetFunnelStats = {
+      totalUploaded: 0,
+      startedSales: 0,
+      matureClosed: 0,
+      positiveGrowth: 0,
+    };
+
+    for (const entry of entries) {
+      const sheet =
+        entry.sheets.find((s) => s.sheetName === entry.selectedSheetName) || entry.sheets[0];
+      if (!sheet) continue;
+      const localMap = entry.id === activeEntry?.id ? mapping : autoDetectMapping(sheet.headers);
+      const { records, funnel } = extractFunnelAndHistoricalRecords(sheet.rows, localMap);
+      allRecords.push(...records);
+      combinedFunnel.totalUploaded += funnel.totalUploaded;
+      combinedFunnel.startedSales += funnel.startedSales;
+    }
+
+    const deduped = mergeHistoricalRecords([], allRecords);
+    combinedFunnel.matureClosed = deduped.merged.length;
+    combinedFunnel.positiveGrowth = deduped.merged.filter((r) => r.target === 1).length;
+
+    return { records: deduped.merged, funnel: combinedFunnel };
+  };
+
+  const handleReplaceBase = () => {
+    if (entries.length === 0) return;
+    const { records, funnel } = collectQueuedRecords();
     if (records.length === 0) {
-      setError('Не удалось извлечь строки с данными. Проверьте сопоставление колонок.');
+      setError('После фильтрации не найдено зрелых SKU. Проверьте сопоставление колонок (Название, Выручка, Окно 90 дн.).');
       return;
     }
-    onReplaceHistoricalDataset(records, {
-      label: pendingSourceLabel || 'Загруженная таблица',
-      sourceType: pendingSourceType,
+    const fileNames = entries.map((e) => e.fileName);
+    onReplaceHistoricalDataset(records, funnel, {
+      label: fileNames.length === 1 ? fileNames[0] : `Пакет из ${fileNames.length} файлов`,
+      sourceType: entries.some((e) => e.sourceType === 'gsheet') ? 'gsheet' : 'file',
+      fileNames,
       rowCount: records.length,
       loadedAt: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }),
     });
     setEvaluatedIdeas(null);
-    setStatusMsg(`Историческая база обновлена: загружено ${formatInt(records.length)} SKU. Все расчёты и аналитика пересчитаны.`);
+    setError(null);
+    setStatusMsg(
+      `База данных ВКУСЛАБ обновлена: загружено ${formatInt(funnel.totalUploaded)} строк, зрелых SKU (90 дн.) — ${formatInt(
+        records.length
+      )}. Все дашборды и валидация пересчитаны.`
+    );
+  };
+
+  const handleMergeIntoBase = () => {
+    if (entries.length === 0) return;
+    const { records, funnel } = collectQueuedRecords();
+    if (records.length === 0) {
+      setError('В загруженных таблицах нет строк для объединения. Проверьте сопоставление колонок.');
+      return;
+    }
+    const { merged, addedCount, updatedCount } = mergeHistoricalRecords(activeRows, records);
+    const nextFunnel: DatasetFunnelStats = {
+      totalUploaded: activeFunnel.totalUploaded + funnel.totalUploaded,
+      startedSales: activeFunnel.startedSales + funnel.startedSales,
+      matureClosed: merged.length,
+      positiveGrowth: merged.filter((r) => r.target === 1).length,
+    };
+    const fileNames = [...sourceInfo.fileNames, ...entries.map((e) => e.fileName)];
+
+    onReplaceHistoricalDataset(merged, nextFunnel, {
+      label: `Объединённая база (${formatInt(merged.length)} SKU)`,
+      sourceType: 'merged',
+      fileNames,
+      rowCount: merged.length,
+      loadedAt: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }),
+    });
+    setEvaluatedIdeas(null);
+    setError(null);
+    setStatusMsg(
+      `Объединение завершено: добавлено ${formatInt(addedCount)} новых SKU, обновлено ${formatInt(
+        updatedCount
+      )} существующих. Всего в базе: ${formatInt(merged.length)} SKU.`
+    );
+  };
+
+  const handleEvaluateAsIdeas = () => {
+    if (!activeSheet) return;
+    const ideas = buildNewProductIdeasFromTable(activeSheet.rows, mapping, existingCategories);
+    setEvaluatedIdeas(ideas);
+    setError(null);
+    setStatusMsg(
+      `Оценено ${ideas.length} новых продуктов из «${activeEntry?.fileName}» относительно активной базы (${formatInt(
+        activeRows.length
+      )} SKU).`
+    );
   };
 
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3 border border-neutral-200 bg-white px-5 py-4">
-        <div>
-          <div className="text-xs font-medium text-neutral-500">Активная историческая база модели</div>
-          <div className="mt-0.5 flex flex-wrap items-center gap-2 text-sm font-semibold text-neutral-900">
-            <span>{sourceInfo.label}</span>
-            <span className="font-mono text-xs font-normal text-neutral-500 tabular-nums">
-              · {formatInt(activeRows.length)} SKU · обновлено в {sourceInfo.loadedAt}
-            </span>
+        <div className="flex items-start gap-3">
+          <Database className="mt-0.5 h-5 w-5 shrink-0 text-teal-700" />
+          <div>
+            <div className="text-xs font-medium text-neutral-500">Активная база данных ВКУСЛАБ</div>
+            <div className="mt-0.5 flex flex-wrap items-center gap-2 text-sm font-semibold text-neutral-900">
+              <span>{sourceInfo.label}</span>
+              <span className="font-mono text-xs font-normal text-neutral-500 tabular-nums">
+                · {formatInt(activeRows.length)} зрелых SKU · загружено {formatInt(activeFunnel.totalUploaded)} строк ·{' '}
+                {sourceInfo.loadedAt}
+              </span>
+            </div>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -155,19 +309,19 @@ export function DataImportView({
             className="inline-flex items-center gap-1.5 rounded border border-neutral-300 bg-white px-3 py-1.5 text-xs font-medium text-neutral-800 hover:bg-neutral-50"
           >
             <Download className="h-3.5 w-3.5" />
-            Скачать шаблон (.xlsx)
+            Шаблон таблицы (.xlsx)
           </button>
           {sourceInfo.sourceType !== 'builtin' && (
             <button
               type="button"
               onClick={() => {
                 onResetDataset();
-                setStatusMsg('Восстановлена исходная база ВкусВилл (2 064 зрелых SKU).');
+                setStatusMsg('Восстановлена исходная база novelty_launch_2026 (2 064 зрелых SKU).');
               }}
               className="inline-flex items-center gap-1.5 rounded border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100"
             >
               <RotateCcw className="h-3.5 w-3.5" />
-              Сбросить к 2 064 SKU
+              Сбросить к novelty_launch_2026
             </button>
           )}
         </div>
@@ -177,24 +331,46 @@ export function DataImportView({
         <div className="border border-neutral-200 bg-white p-5">
           <div className="flex items-center gap-2 text-base font-semibold text-neutral-900">
             <Upload className="h-4 w-4 text-teal-700" />
-            Загрузка файла таблицы (.xlsx, .xls, .csv)
+            Загрузка Excel (.xlsx) и CSV (.csv) — мультизагрузка
           </div>
           <p className="mt-1 text-xs text-neutral-500">
-            Загрузите файл со списком новых придуманных продуктов для оценки ТЗ или новую историческую выгрузку SKU.
-            Обработка идёт локально в браузере.
+            Загрузите один или несколько файлов сразу либо обновлённую версию существующей таблицы (например,
+            novelty_launch_2026.xlsx). Система сама распознает листы, столбцы и типы данных.
           </p>
 
-          <label className="mt-4 flex cursor-pointer flex-col items-center justify-center rounded border border-dashed border-neutral-300 bg-neutral-50/60 px-4 py-8 text-center transition-colors hover:border-teal-600 hover:bg-teal-50/30">
+          <label
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDragOver(true);
+            }}
+            onDragLeave={() => setIsDragOver(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setIsDragOver(false);
+              handleFilesSelected(e.dataTransfer.files);
+            }}
+            className={`mt-4 flex cursor-pointer flex-col items-center justify-center rounded border border-dashed px-4 py-8 text-center transition-colors ${
+              isDragOver
+                ? 'border-teal-700 bg-teal-50/50'
+                : 'border-neutral-300 bg-neutral-50/60 hover:border-teal-600 hover:bg-teal-50/30'
+            }`}
+          >
             <FileSpreadsheet className="h-7 w-7 text-teal-700" />
             <span className="mt-2 text-xs font-semibold text-neutral-800">
-              {loading ? 'Читаем таблицу...' : 'Нажмите для выбора файла Excel или CSV'}
+              {loading ? 'Читаем структуру таблиц...' : 'Перетащите файлы сюда или нажмите для выбора'}
             </span>
-            <span className="mt-1 text-[11px] text-neutral-500">Поддерживаются .xlsx, .xls, .csv, .tsv</span>
+            <span className="mt-1 text-[11px] text-neutral-500">
+              Поддержка нескольких файлов одновременно: .xlsx, .xls, .csv, .tsv
+            </span>
             <input
               type="file"
+              multiple
               accept=".xlsx,.xls,.csv,.tsv"
               className="hidden"
-              onChange={(e) => handleFileUpload(e.target.files?.[0])}
+              onChange={(e) => {
+                handleFilesSelected(e.target.files);
+                e.target.value = '';
+              }}
             />
           </label>
         </div>
@@ -202,11 +378,11 @@ export function DataImportView({
         <div className="border border-neutral-200 bg-white p-5">
           <div className="flex items-center gap-2 text-base font-semibold text-neutral-900">
             <Link2 className="h-4 w-4 text-teal-700" />
-            Ссылка на Google Таблицу (Google Sheets)
+            Подключение Google Таблицы (по ссылке)
           </div>
           <p className="mt-1 text-xs text-neutral-500">
-            Вставьте ссылку на Google Таблицу с открытым доступом («Все, у кого есть ссылка — Читатель»). Первый лист
-            загрузится автоматически.
+            Вставьте ссылку на Google Таблицу с открытым доступом («Все, у кого есть ссылка — Читатель»). Можно
+            комбинировать с загруженными Excel/CSV-файлами.
           </p>
 
           <form onSubmit={handleGoogleSheetLoad} className="mt-4 space-y-3">
@@ -228,7 +404,7 @@ export function DataImportView({
               disabled={loading || !gsheetUrl.trim()}
               className="inline-flex items-center gap-2 rounded border border-teal-700 bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50"
             >
-              {loading ? 'Загружаем...' : 'Загрузить по ссылке Google Sheets'}
+              {loading ? 'Загружаем...' : 'Добавить Google Таблицу'}
             </button>
           </form>
         </div>
@@ -248,62 +424,158 @@ export function DataImportView({
         </div>
       )}
 
-      {parsedTable && (
-        <div className="border border-neutral-200 bg-white p-5">
+      {entries.length > 0 && activeEntry && activeSheet && (
+        <div className="space-y-5 border border-neutral-200 bg-white p-5">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 pb-4">
             <div>
               <h2 className="text-base font-semibold text-neutral-900">
-                Предпросмотр и сопоставление колонок ({pendingSourceLabel})
+                Загруженные таблицы ({entries.length}) — структура, листы и сопоставление
               </h2>
-              <p className="mt-0.5 font-mono text-xs text-neutral-500 tabular-nums">
-                Лист: {parsedTable.sheetName} · Строк: {formatInt(parsedTable.rows.length)} · Колонок:{' '}
-                {parsedTable.headers.length}
+              <p className="mt-0.5 text-xs text-neutral-500">
+                Выберите файл и лист Excel, проверьте автоматически определённые типы данных и сопоставление с моделью.
               </p>
             </div>
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
-                onClick={handleEvaluateAsIdeas}
+                onClick={handleReplaceBase}
                 className="rounded border border-teal-700 bg-teal-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-800"
               >
-                Оценить как список новых продуктов
+                Загрузить как новую базу
               </button>
               <button
                 type="button"
-                onClick={handleApplyAsHistory}
+                onClick={handleMergeIntoBase}
+                className="inline-flex items-center gap-1.5 rounded border border-neutral-900 bg-neutral-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-neutral-800"
+              >
+                <GitMerge className="h-3.5 w-3.5" />
+                Объединить с текущей базой
+              </button>
+              <button
+                type="button"
+                onClick={handleEvaluateAsIdeas}
                 className="rounded border border-neutral-300 bg-white px-3.5 py-2 text-xs font-semibold text-neutral-800 hover:bg-neutral-50"
               >
-                Заменить историческую базу
+                Оценить как список новинок
               </button>
             </div>
           </div>
 
-          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
-            {MAPPING_LABELS.map((field) => (
-              <div key={field.key}>
-                <label className="block text-[11px] font-semibold text-neutral-600">{field.label}</label>
-                <select
-                  value={mapping[field.key] || ''}
-                  onChange={(e) => setMapping((prev) => ({ ...prev, [field.key]: e.target.value || undefined }))}
-                  className="mt-1 w-full rounded border border-neutral-300 bg-white px-2.5 py-1.5 text-xs text-neutral-900 focus:border-teal-700 focus:outline-none"
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+            {entries.map((ent) => {
+              const isSelected = ent.id === activeEntry.id;
+              const curSheet = ent.sheets.find((s) => s.sheetName === ent.selectedSheetName) || ent.sheets[0];
+              return (
+                <div
+                  key={ent.id}
+                  onClick={() => {
+                    setActiveEntryId(ent.id);
+                    if (curSheet) setMapping(autoDetectMapping(curSheet.headers));
+                  }}
+                  className={`cursor-pointer border p-3 transition-colors ${
+                    isSelected
+                      ? 'border-teal-700 bg-teal-50/30'
+                      : 'border-neutral-200 bg-neutral-50/50 hover:border-neutral-300'
+                  }`}
                 >
-                  <option value="">— не выбрано —</option>
-                  {parsedTable.headers.map((h) => (
-                    <option key={h} value={h}>
-                      {h}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ))}
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-semibold text-neutral-900">{ent.fileName}</div>
+                      <div className="mt-0.5 font-mono text-[11px] text-neutral-500 tabular-nums">
+                        Листов: {ent.sheets.length} · Строк: {formatInt(curSheet?.rows.length || 0)}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleRemoveEntry(ent.id);
+                      }}
+                      className="p-1 text-neutral-400 hover:text-red-700"
+                      aria-label={`Удалить файл ${ent.fileName}`}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  {ent.sheets.length > 1 && (
+                    <div className="mt-2" onClick={(e) => e.stopPropagation()}>
+                      <label className="block text-[10px] font-medium text-neutral-500">Лист Excel:</label>
+                      <select
+                        value={ent.selectedSheetName}
+                        onChange={(e) => handleSheetChange(ent.id, e.target.value)}
+                        className="mt-0.5 w-full rounded border border-neutral-300 bg-white px-2 py-1 text-xs text-neutral-900"
+                      >
+                        {ent.sheets.map((sh) => (
+                          <option key={sh.sheetName} value={sh.sheetName}>
+                            {sh.sheetName} ({formatInt(sh.rows.length)} стр.)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
 
-          <div className="mt-4 overflow-x-auto border-t border-neutral-200 pt-4">
-            <div className="mb-2 text-xs font-semibold text-neutral-700">Первые 5 строк таблицы</div>
+          <div>
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-neutral-600">
+              Обнаруженные столбцы и типы данных — «{activeSheet.sheetName}» ({activeSheet.schema.length} кол.)
+            </h3>
+            <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+              {activeSheet.schema.map((col) => (
+                <div key={col.name} className="border border-neutral-200 bg-neutral-50/50 p-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate font-mono text-[11px] font-semibold text-neutral-900">{col.name}</span>
+                    <span className="shrink-0 font-mono text-[10px] text-teal-800">{TYPE_LABELS[col.type]}</span>
+                  </div>
+                  <div className="mt-1 font-mono text-[10px] text-neutral-500 tabular-nums">
+                    Заполнено: {formatInt(col.nonEmptyCount)} / {formatInt(col.totalCount)}
+                  </div>
+                  {col.samples.length > 0 && (
+                    <div className="mt-1 truncate text-[11px] text-neutral-600">
+                      Примеры: {col.samples.join(' · ')}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="border-t border-neutral-200 pt-4">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-neutral-600">
+              Сопоставление столбцов с внутренней моделью ВКУСЛАБ
+            </h3>
+            <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+              {MAPPING_LABELS.map((field) => (
+                <div key={field.key}>
+                  <label className="block text-[11px] font-semibold text-neutral-600">{field.label}</label>
+                  <select
+                    value={mapping[field.key] || ''}
+                    onChange={(e) => setMapping((prev) => ({ ...prev, [field.key]: e.target.value || undefined }))}
+                    className="mt-1 w-full rounded border border-neutral-300 bg-white px-2.5 py-1.5 text-xs text-neutral-900 focus:border-teal-700 focus:outline-none"
+                  >
+                    <option value="">— не выбрано —</option>
+                    {activeSheet.headers.map((h) => (
+                      <option key={h} value={h}>
+                        {h}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="overflow-x-auto border-t border-neutral-200 pt-4">
+            <div className="mb-2 text-xs font-semibold text-neutral-700">
+              Предварительный просмотр данных (первые 6 строк из {formatInt(activeSheet.rows.length)})
+            </div>
             <table className="w-full border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-neutral-200 text-[11px] font-medium text-neutral-500">
-                  {parsedTable.headers.slice(0, 8).map((h) => (
+                  {activeSheet.headers.slice(0, 10).map((h) => (
                     <th key={h} className="whitespace-nowrap py-2 pr-4">
                       {h}
                     </th>
@@ -311,9 +583,9 @@ export function DataImportView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-neutral-200">
-                {parsedTable.rows.slice(0, 5).map((row, idx) => (
+                {activeSheet.rows.slice(0, 6).map((row, idx) => (
                   <tr key={idx}>
-                    {parsedTable.headers.slice(0, 8).map((h) => (
+                    {activeSheet.headers.slice(0, 10).map((h) => (
                       <td key={h} className="max-w-[200px] truncate py-2 pr-4 text-neutral-700">
                         {String(row[h] ?? '')}
                       </td>
@@ -329,17 +601,18 @@ export function DataImportView({
       {evaluatedIdeas && (
         <div className="border border-neutral-200 bg-white p-5">
           <h3 className="text-base font-semibold text-neutral-900">
-            Пакетная оценка загруженных новинок ({evaluatedIdeas.length})
+            Оценка загруженных новинок ({evaluatedIdeas.length})
           </h3>
           <p className="mt-0.5 text-xs text-neutral-500">
-            Для позиций без истории в базе модель честно отказывается от ML-скоринга и предлагает ограниченный тест.
+            Для позиций без истории в активной базе ВКУСЛАБ модель честно отказывается от ML-скоринга и предлагает
+            ограниченный тест.
           </p>
 
           <div className="mt-3 overflow-x-auto">
             <table className="w-full border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-neutral-200 text-[11px] font-medium text-neutral-500">
-                  <th className="py-2 pr-3">Придуманный продукт</th>
+                  <th className="py-2 pr-3">Новый продукт</th>
                   <th className="py-2 px-2">Режим / категория</th>
                   <th className="py-2 px-2 text-right">План точек / цена</th>
                   <th className="py-2 px-2 text-right">ML-оценка прокси</th>

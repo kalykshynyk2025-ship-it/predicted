@@ -1,6 +1,7 @@
 export type Season = 'зима' | 'весна' | 'лето' | 'осень';
 export type AbcTier = 'A' | 'B' | 'C';
 export type ProductMode = 'existing' | 'novel';
+export type InferredColumnType = 'number' | 'date' | 'boolean' | 'string' | 'empty';
 
 export interface SkuRecord {
   id: number;
@@ -41,6 +42,25 @@ export interface ValidationMetric {
   recall: number;
   f1: number;
   confusion: number[][];
+}
+
+export interface ValidationSummary {
+  trainCount: number;
+  testCount: number;
+  testPos: number;
+  testNeg: number;
+  splitLabel: string;
+  global: ValidationMetric;
+  category: ValidationMetric;
+  model: ValidationMetric;
+  isBuiltinBaseline: boolean;
+}
+
+export interface DatasetFunnelStats {
+  totalUploaded: number;
+  startedSales: number;
+  matureClosed: number;
+  positiveGrowth: number;
 }
 
 export interface LaunchDataset {
@@ -148,7 +168,16 @@ export interface DictionaryField {
 
 export interface DatasetSourceInfo {
   label: string;
-  sourceType: 'builtin' | 'file' | 'gsheet';
+  sourceType: 'builtin' | 'file' | 'gsheet' | 'merged';
+  fileNames: string[];
   rowCount: number;
   loadedAt: string;
+}
+
+export interface ColumnSchemaInfo {
+  name: string;
+  type: InferredColumnType;
+  nonEmptyCount: number;
+  totalCount: number;
+  samples: string[];
 }

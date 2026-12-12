@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Printer } from 'lucide-react';
 import { DataImportView } from './components/DataImportView';
 import { HistoricalAnalyticsView } from './components/HistoricalAnalyticsView';
@@ -8,13 +8,16 @@ import { SkuCatalogView } from './components/SkuCatalogView';
 import { SkuDetailModal } from './components/SkuDetailModal';
 import {
   DATASET,
+  DEFAULT_FUNNEL_STATS,
   DEFAULT_SKU_ROWS,
   buildEmpiricalCoefficients,
+  computeChronologicalValidation,
   formatInt,
   getGroupsForCategory,
   getWaysForSelection,
 } from './lib/predictor';
 import type {
+  DatasetFunnelStats,
   DatasetSourceInfo,
   LaunchInput,
   ModelCoefficients,
@@ -25,7 +28,7 @@ import type {
 
 type ActiveTab = 'estimate' | 'import' | 'history' | 'catalog' | 'method';
 
-const STORAGE_KEY = 'predskazatel_saved_scenarios_v1';
+const STORAGE_KEY = 'vkuslab_saved_scenarios_v1';
 
 const DEFAULT_INPUT: LaunchInput = {
   mode: 'existing',
@@ -105,13 +108,20 @@ export default function App() {
   const [copiedLink, setCopiedLink] = useState(false);
 
   const [activeRows, setActiveRows] = useState<SkuRecord[]>(DEFAULT_SKU_ROWS);
+  const [activeFunnel, setActiveFunnel] = useState<DatasetFunnelStats>(DEFAULT_FUNNEL_STATS);
   const [activeCoef, setActiveCoef] = useState<ModelCoefficients>(DATASET.coef);
   const [sourceInfo, setSourceInfo] = useState<DatasetSourceInfo>({
-    label: 'Базовая когорта ВкусВилл 2026',
+    label: 'novelty_launch_2026.xlsx (исходная база)',
     sourceType: 'builtin',
+    fileNames: ['novelty_launch_2026.xlsx'],
     rowCount: DEFAULT_SKU_ROWS.length,
     loadedAt: 'встроено',
   });
+
+  const activeValidation = useMemo(
+    () => computeChronologicalValidation(activeRows, sourceInfo.sourceType === 'builtin'),
+    [activeRows, sourceInfo.sourceType]
+  );
 
   useEffect(() => {
     try {
@@ -193,8 +203,13 @@ export default function App() {
     setActiveTab('estimate');
   };
 
-  const handleReplaceHistoricalDataset = (rows: SkuRecord[], info: DatasetSourceInfo) => {
+  const handleReplaceHistoricalDataset = (
+    rows: SkuRecord[],
+    funnel: DatasetFunnelStats,
+    info: DatasetSourceInfo
+  ) => {
     setActiveRows(rows);
+    setActiveFunnel(funnel);
     setActiveCoef(buildEmpiricalCoefficients(rows));
     setSourceInfo(info);
 
@@ -213,10 +228,12 @@ export default function App() {
 
   const handleResetDataset = () => {
     setActiveRows(DEFAULT_SKU_ROWS);
+    setActiveFunnel(DEFAULT_FUNNEL_STATS);
     setActiveCoef(DATASET.coef);
     setSourceInfo({
-      label: 'Базовая когорта ВкусВилл 2026',
+      label: 'novelty_launch_2026.xlsx (исходная база)',
       sourceType: 'builtin',
+      fileNames: ['novelty_launch_2026.xlsx'],
       rowCount: DEFAULT_SKU_ROWS.length,
       loadedAt: 'встроено',
     });
@@ -257,7 +274,7 @@ export default function App() {
 
   const navItems: Array<{ id: ActiveTab; label: string }> = [
     { id: 'estimate', label: 'Оценка новинки' },
-    { id: 'import', label: 'Загрузка данных' },
+    { id: 'import', label: 'База данных' },
     { id: 'history', label: 'Историческая аналитика' },
     { id: 'catalog', label: 'Каталог SKU' },
     { id: 'method', label: 'Модель и пилот' },
@@ -266,12 +283,15 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#F6F8F7] text-[#132228]">
       <header className="no-print border-b border-neutral-200 bg-white">
-        <div className="mx-auto flex max-w-[1320px] items-center justify-between gap-8 px-4 py-3.5 sm:px-6">
+        <div className="mx-auto flex max-w-[1320px] flex-wrap items-center justify-between gap-4 px-4 py-3.5 sm:flex-nowrap sm:gap-8 sm:px-6">
           <div className="shrink-0 whitespace-nowrap text-lg font-bold tracking-tight text-neutral-900">
-            Предсказатель
+            ВКУСЛАБ
           </div>
 
-          <nav className="flex items-center gap-1 overflow-x-auto" aria-label="Разделы приложения">
+          <nav
+            className="order-3 flex w-full items-center gap-1 overflow-x-auto pb-1 sm:order-2 sm:w-auto sm:pb-0"
+            aria-label="Разделы платформы"
+          >
             {navItems.map((item) => {
               const active = activeTab === item.id;
               return (
@@ -294,13 +314,26 @@ export default function App() {
           <button
             type="button"
             onClick={() => window.print()}
-            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded border border-neutral-300 bg-white px-3 py-1.5 text-xs font-semibold text-neutral-800 hover:bg-neutral-50"
+            className="order-2 inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded border border-neutral-300 bg-white px-3 py-1.5 text-xs font-semibold text-neutral-800 hover:bg-neutral-50 sm:order-3"
           >
             <Printer className="h-3.5 w-3.5" />
             Печать / PDF
           </button>
         </div>
       </header>
+
+      <div className="no-print border-b border-neutral-200 bg-white/60">
+        <div className="mx-auto flex max-w-[1320px] flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs text-neutral-600 sm:px-6">
+          <span>Лаборатория прогнозирования успешности новинок · ВкусВилл</span>
+          <button
+            type="button"
+            onClick={() => setActiveTab('import')}
+            className="font-mono text-[11px] text-teal-800 hover:underline tabular-nums"
+          >
+            Источник: {sourceInfo.label} ({formatInt(activeRows.length)} SKU)
+          </button>
+        </div>
+      </div>
 
       <main className="mx-auto max-w-[1320px] px-4 py-5 sm:px-6">
         {activeTab === 'estimate' && (
@@ -322,6 +355,7 @@ export default function App() {
         {activeTab === 'import' && (
           <DataImportView
             activeRows={activeRows}
+            activeFunnel={activeFunnel}
             activeCoef={activeCoef}
             sourceInfo={sourceInfo}
             onReplaceHistoricalDataset={handleReplaceHistoricalDataset}
@@ -336,6 +370,7 @@ export default function App() {
         {activeTab === 'history' && (
           <HistoricalAnalyticsView
             rows={activeRows}
+            funnel={activeFunnel}
             isCustomDataset={sourceInfo.sourceType !== 'builtin'}
             onSelectCategoryForEstimate={handleSelectCategoryForEstimate}
           />
@@ -343,12 +378,14 @@ export default function App() {
 
         {activeTab === 'catalog' && <SkuCatalogView rows={activeRows} onSelectSku={setSelectedSku} />}
 
-        {activeTab === 'method' && <ModelAndPilotView />}
+        {activeTab === 'method' && (
+          <ModelAndPilotView validation={activeValidation} activeRowCount={activeRows.length} />
+        )}
       </main>
 
       <footer className="no-print mx-auto max-w-[1320px] border-t border-neutral-200 px-4 py-4 text-[11px] text-neutral-500 sm:px-6">
-        Активная база: {sourceInfo.label} ({formatInt(activeRows.length)} зрелых SKU). Все расчёты, импорт Excel/CSV и
-        ссылки на Google Таблицы выполняются в браузере.
+        ВКУСЛАБ · Лаборатория прогнозирования успешности новинок. База: {sourceInfo.label} (
+        {formatInt(activeRows.length)} зрелых SKU).
       </footer>
 
       <SkuDetailModal
