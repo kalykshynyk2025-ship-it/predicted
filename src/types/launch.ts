@@ -1,5 +1,6 @@
 export type Season = 'зима' | 'весна' | 'лето' | 'осень';
 export type AbcTier = 'A' | 'B' | 'C';
+export type ProductMode = 'existing' | 'novel';
 
 export interface SkuRecord {
   id: number;
@@ -57,14 +58,19 @@ export interface LaunchDataset {
 }
 
 export interface LaunchInput {
+  mode: ProductMode;
   name: string;
+  conceptNote: string;
   category: string;
   group: string;
   way: string;
+  customCategoryName: string;
+  referenceCategory: string;
   season: Season;
   geo: string;
   stores: number;
   price: number;
+  targetMarginRate: number;
 }
 
 export interface SavedScenario extends LaunchInput {
@@ -101,6 +107,7 @@ export interface EvaluationResult {
   adequate: boolean;
   groupValid: boolean;
   hasHistory: boolean;
+  isNovelMode: boolean;
   scopeLabel: string;
   poolSize: number;
   categorySize: number;
@@ -137,4 +144,11 @@ export interface DictionaryField {
   description: string;
   preLaunch: boolean;
   note: string;
+}
+
+export interface DatasetSourceInfo {
+  label: string;
+  sourceType: 'builtin' | 'file' | 'gsheet';
+  rowCount: number;
+  loadedAt: string;
 }

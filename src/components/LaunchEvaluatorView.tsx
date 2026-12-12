@@ -2,9 +2,12 @@ import { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   BookmarkPlus,
+  Check,
   CheckCircle2,
   Info,
+  Link2,
   Search,
+  Sparkles,
   Trash2,
   TrendingDown,
   TrendingUp,
@@ -20,36 +23,99 @@ import {
   getGroupsForCategory,
   getWaysForSelection,
 } from '../lib/predictor';
-import type { LaunchInput, SavedScenario, Season, SkuRecord } from '../types/launch';
+import type { LaunchInput, ModelCoefficients, SavedScenario, Season, SkuRecord } from '../types/launch';
 
 interface LaunchEvaluatorViewProps {
   input: LaunchInput;
+  activeRows: SkuRecord[];
+  activeCoef: ModelCoefficients;
   onChangeInput: (next: LaunchInput) => void;
   savedScenarios: SavedScenario[];
   onSaveScenario: (score: number | null, adequate: boolean) => void;
   onLoadScenario: (scenario: SavedScenario) => void;
   onDeleteScenario: (id: string) => void;
   onSelectSku: (sku: SkuRecord) => void;
+  onCopyTestLink: () => void;
+  copiedLink: boolean;
 }
 
 const SEASONS: Season[] = ['зима', 'весна', 'лето', 'осень'];
 
+const INVENTED_PRESETS: Array<{ label: string; build: (cats: string[]) => Partial<LaunchInput> }> = [
+  {
+    label: 'Комбуча облепиха-имбирь',
+    build: () => ({
+      mode: 'existing',
+      name: 'Комбуча облепиха-имбирь без сахара, 330 мл',
+      conceptNote: 'Функциональный ферментированный напиток с пробиотиками на натуральном соке',
+      category: 'Напитки',
+      group: 'Лимонады в стекле, пэт',
+      way: 'Путь Напитки',
+      season: 'лето',
+      geo: 'Москва и МО',
+      stores: 240,
+      price: 165,
+      targetMarginRate: 46,
+    }),
+  },
+  {
+    label: 'Протеин-пудинг фисташка',
+    build: () => ({
+      mode: 'existing',
+      name: 'Десерт творожный протеиновый «Фисташка-матча», 140 г',
+      conceptNote: '18 г белка, без добавленного сахара, короткий срок хранения 7 суток',
+      category: 'Молочная Продукция',
+      group: 'Творог мягкий',
+      way: 'Путь Молочный',
+      season: 'весна',
+      geo: 'Москва, СПб',
+      stores: 480,
+      price: 129,
+      targetMarginRate: 48,
+    }),
+  },
+  {
+    label: 'Принципиально новый продукт',
+    build: (cats) => ({
+      mode: 'novel',
+      name: 'Адаптогенные мармеладные кубики с магнием и ромашкой, 60 г',
+      conceptNote: 'Новая ниша вечернего функционального перекуса без прямых аналогов в матрице',
+      customCategoryName: 'Функциональные нутри-снеки (новая ниша)',
+      referenceCategory: cats.includes('Сладости, кондитерские изделия')
+        ? 'Сладости, кондитерские изделия'
+        : cats[0] || '',
+      season: 'зима',
+      geo: 'Флагманские точки Москвы',
+      stores: 90,
+      price: 245,
+      targetMarginRate: 52,
+    }),
+  },
+];
+
 export function LaunchEvaluatorView({
   input,
+  activeRows,
+  activeCoef,
   onChangeInput,
   savedScenarios,
   onSaveScenario,
   onLoadScenario,
   onDeleteScenario,
   onSelectSku,
+  onCopyTestLink,
+  copiedLink,
 }: LaunchEvaluatorViewProps) {
   const [analogQuery, setAnalogQuery] = useState('');
 
-  const categories = useMemo(() => getCategories(), []);
-  const groups = useMemo(() => getGroupsForCategory(input.category), [input.category]);
-  const ways = useMemo(() => getWaysForSelection(input.category, input.group), [input.category, input.group]);
+  const categories = useMemo(() => getCategories(activeRows), [activeRows]);
+  const groups = useMemo(() => getGroupsForCategory(input.category, activeRows), [input.category, activeRows]);
+  const ways = useMemo(
+    () => getWaysForSelection(input.category, input.group, activeRows),
+    [input.category, input.group, activeRows]
+  );
 
-  const result = useMemo(() => evaluateLaunch(input), [input]);
+  const result = useMemo(() => evaluateLaunch(input, activeRows, activeCoef), [input, activeRows, activeCoef]);
 
   const filteredAnalogs = useMemo(() => {
     const q = analogQuery.trim().toLowerCase();
@@ -63,17 +129,34 @@ export function LaunchEvaluatorView({
   }, [result.analogs, analogQuery]);
 
   const handleCategoryChange = (category: string) => {
-    const nextGroups = getGroupsForCategory(category);
+    const nextGroups = getGroupsForCategory(category, activeRows);
     const nextGroup = nextGroups[0] || '';
-    const nextWays = getWaysForSelection(category, nextGroup);
+    const nextWays = getWaysForSelection(category, nextGroup, activeRows);
     const nextWay = nextWays[0] || '';
     onChangeInput({ ...input, category, group: nextGroup, way: nextWay });
   };
 
   const handleGroupChange = (group: string) => {
-    const nextWays = getWaysForSelection(input.category, group);
+    const nextWays = getWaysForSelection(input.category, group, activeRows);
     const nextWay = nextWays.includes(input.way) ? input.way : nextWays[0] || '';
     onChangeInput({ ...input, group, way: nextWay });
+  };
+
+  const applyPreset = (patch: Partial<LaunchInput>) => {
+    const cat = patch.category ?? input.category;
+    const validCat = categories.includes(cat) ? cat : categories[0] || '';
+    const catGroups = getGroupsForCategory(validCat, activeRows);
+    const grp = patch.group && catGroups.includes(patch.group) ? patch.group : catGroups[0] || '';
+    const grpWays = getWaysForSelection(validCat, grp, activeRows);
+    const way = patch.way && grpWays.includes(patch.way) ? patch.way : grpWays[0] || '';
+
+    onChangeInput({
+      ...input,
+      ...patch,
+      category: patch.mode === 'novel' ? '' : validCat,
+      group: patch.mode === 'novel' ? '' : grp,
+      way: patch.mode === 'novel' ? '' : way,
+    });
   };
 
   const maxLogitAbs = useMemo(() => {
@@ -97,18 +180,95 @@ export function LaunchEvaluatorView({
       <div className="border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs leading-relaxed text-amber-950">
         <span className="font-semibold">Важное методическое ограничение:</span> модель оценивает вероятность
         положительного прироста выручки и количества на 61–90-й день (прокси), а не попадание в основной ассортимент
-        после 90-го дня. Данные после 90-го дня в текущей выгрузке отсутствуют. Финальное решение о запуске принимает
-        продакт-менеджер.
+        после 90-го дня. Для принципиально новых придуманных продуктов без аналогов ML-скоринг отключается, а решение
+        принимает продакт-менеджер по пилотному тесту.
       </div>
 
-      <div className="print-full grid grid-cols-1 gap-5 lg:grid-cols-[340px_minmax(0,1fr)]">
+      <div className="print-full grid grid-cols-1 gap-5 lg:grid-cols-[355px_minmax(0,1fr)]">
         <aside className="no-print space-y-4">
           <div className="border border-neutral-200 bg-white p-5">
-            <h2 className="text-base font-semibold text-neutral-900">Параметры ТЗ новинки</h2>
-            <p className="mt-1 text-xs text-neutral-500">
-              В ML входят только категория, группа и направление. Остальные поля задают контекст и проверку диапазонов
-              аналогов.
-            </p>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-base font-semibold text-neutral-900">ТЗ придуманной новинки</h2>
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeInput({
+                    ...input,
+                    mode: 'novel',
+                    name: '',
+                    conceptNote: '',
+                    customCategoryName: '',
+                    stores: 80,
+                    price: 199,
+                  })
+                }
+                className="text-xs font-medium text-teal-800 hover:underline"
+              >
+                Очистить
+              </button>
+            </div>
+
+            <div className="mt-3 grid grid-cols-2 gap-1.5 rounded border border-neutral-200 bg-neutral-50 p-1">
+              <button
+                type="button"
+                onClick={() => {
+                  const fallbackCat = input.category || categories[0] || '';
+                  const nextGroups = getGroupsForCategory(fallbackCat, activeRows);
+                  const nextGrp = input.group || nextGroups[0] || '';
+                  const nextWays = getWaysForSelection(fallbackCat, nextGrp, activeRows);
+                  onChangeInput({
+                    ...input,
+                    mode: 'existing',
+                    category: fallbackCat,
+                    group: nextGrp,
+                    way: input.way || nextWays[0] || '',
+                  });
+                }}
+                className={`rounded px-2 py-1.5 text-[11px] font-semibold transition-colors ${
+                  input.mode === 'existing'
+                    ? 'bg-neutral-900 text-white'
+                    : 'text-neutral-600 hover:text-neutral-900'
+                }`}
+              >
+                С историей аналогов
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeInput({
+                    ...input,
+                    mode: 'novel',
+                    referenceCategory: input.referenceCategory || input.category || categories[0] || '',
+                  })
+                }
+                className={`rounded px-2 py-1.5 text-[11px] font-semibold transition-colors ${
+                  input.mode === 'novel'
+                    ? 'bg-neutral-900 text-white'
+                    : 'text-neutral-600 hover:text-neutral-900'
+                }`}
+              >
+                Принципиально новый
+              </button>
+            </div>
+
+            <div className="mt-3">
+              <div className="flex items-center gap-1 text-[11px] font-medium text-neutral-500">
+                <Sparkles className="h-3 w-3 text-teal-700" />
+                Быстрый тест придуманного продукта:
+              </div>
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {INVENTED_PRESETS.map((p) => (
+                  <button
+                    key={p.label}
+                    type="button"
+                    onClick={() => applyPreset(p.build(categories))}
+                    className="rounded border border-neutral-200 bg-neutral-50 px-2 py-1 text-[11px] font-medium text-neutral-700 hover:border-teal-600 hover:bg-teal-50/40"
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+            </div>
 
             <form
               className="mt-4 space-y-3"
@@ -118,74 +278,126 @@ export function LaunchEvaluatorView({
             >
               <div>
                 <label htmlFor="tz-name" className="block text-xs font-semibold text-neutral-700">
-                  Название / описание новинки
+                  Название придуманной новинки
                 </label>
                 <input
                   id="tz-name"
                   type="text"
                   value={input.name}
                   onChange={(e) => onChangeInput({ ...input, name: e.target.value })}
-                  placeholder="Например, Лимонад клубника-мята"
+                  placeholder="Введите название нового продукта"
                   className="mt-1 w-full rounded border border-neutral-300 bg-white px-3 py-2 text-sm text-neutral-900 focus:border-teal-700 focus:outline-none"
                 />
               </div>
 
               <div>
-                <label htmlFor="tz-category" className="block text-xs font-semibold text-neutral-700">
-                  Товарная категория
+                <label htmlFor="tz-concept" className="block text-xs font-semibold text-neutral-700">
+                  Идея / УТП и состав (для подбора аналогов)
                 </label>
-                <select
-                  id="tz-category"
-                  value={input.category}
-                  onChange={(e) => handleCategoryChange(e.target.value)}
-                  className="mt-1 w-full rounded border border-neutral-300 bg-white px-3 py-2 text-sm text-neutral-900 focus:border-teal-700 focus:outline-none"
-                >
-                  {categories.map((cat) => (
-                    <option key={cat} value={cat}>
-                      {cat}
-                    </option>
-                  ))}
-                  <option value="">Новая / неизвестная категория</option>
-                </select>
+                <textarea
+                  id="tz-concept"
+                  rows={2}
+                  value={input.conceptNote}
+                  onChange={(e) => onChangeInput({ ...input, conceptNote: e.target.value })}
+                  placeholder="Ключевые ингредиенты, формат упаковки, целевой сценарий"
+                  className="mt-1 w-full rounded border border-neutral-300 bg-white px-3 py-1.5 text-xs text-neutral-900 focus:border-teal-700 focus:outline-none"
+                />
               </div>
 
-              <div>
-                <label htmlFor="tz-group" className="block text-xs font-semibold text-neutral-700">
-                  Товарная группа
-                </label>
-                <select
-                  id="tz-group"
-                  value={input.group}
-                  onChange={(e) => handleGroupChange(e.target.value)}
-                  className="mt-1 w-full rounded border border-neutral-300 bg-white px-3 py-2 text-sm text-neutral-900 focus:border-teal-700 focus:outline-none"
-                >
-                  {groups.map((grp) => (
-                    <option key={grp} value={grp}>
-                      {grp}
-                    </option>
-                  ))}
-                  <option value="">Новая / неизвестная группа</option>
-                </select>
-              </div>
+              {input.mode === 'existing' ? (
+                <>
+                  <div>
+                    <label htmlFor="tz-category" className="block text-xs font-semibold text-neutral-700">
+                      Товарная категория
+                    </label>
+                    <select
+                      id="tz-category"
+                      value={input.category}
+                      onChange={(e) => handleCategoryChange(e.target.value)}
+                      className="mt-1 w-full rounded border border-neutral-300 bg-white px-3 py-2 text-sm text-neutral-900 focus:border-teal-700 focus:outline-none"
+                    >
+                      {categories.map((cat) => (
+                        <option key={cat} value={cat}>
+                          {cat}
+                        </option>
+                      ))}
+                      <option value="">Новая / неизвестная категория</option>
+                    </select>
+                  </div>
 
-              <div>
-                <label htmlFor="tz-way" className="block text-xs font-semibold text-neutral-700">
-                  Направление / путь
-                </label>
-                <select
-                  id="tz-way"
-                  value={input.way}
-                  onChange={(e) => onChangeInput({ ...input, way: e.target.value })}
-                  className="mt-1 w-full rounded border border-neutral-300 bg-white px-3 py-2 text-sm text-neutral-900 focus:border-teal-700 focus:outline-none"
-                >
-                  {ways.map((way) => (
-                    <option key={way} value={way}>
-                      {way}
-                    </option>
-                  ))}
-                  <option value="">Неизвестное направление</option>
-                </select>
-              </div>
+                  <div>
+                    <label htmlFor="tz-group" className="block text-xs font-semibold text-neutral-700">
+                      Товарная группа
+                    </label>
+                    <select
+                      id="tz-group"
+                      value={input.group}
+                      onChange={(e) => handleGroupChange(e.target.value)}
+                      className="mt-1 w-full rounded border border-neutral-300 bg-white px-3 py-2 text-sm text-neutral-900 focus:border-teal-700 focus:outline-none"
+                    >
+                      {groups.map((grp) => (
+                        <option key={grp} value={grp}>
+                          {grp}
+                        </option>
+                      ))}
+                      <option value="">Новая / неизвестная группа</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label htmlFor="tz-way" className="block text-xs font-semibold text-neutral-700">
+                      Направление / путь
+                    </label>
+                    <select
+                      id="tz-way"
+                      value={input.way}
+                      onChange={(e) => onChangeInput({ ...input, way: e.target.value })}
+                      className="mt-1 w-full rounded border border-neutral-300 bg-white px-3 py-2 text-sm text-neutral-900 focus:border-teal-700 focus:outline-none"
+                    >
+                      {ways.map((way) => (
+                        <option key={way} value={way}>
+                          {way}
+                        </option>
+                      ))}
+                      <option value="">Неизвестное направление</option>
+                    </select>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div>
+                    <label htmlFor="tz-custom-cat" className="block text-xs font-semibold text-neutral-700">
+                      Название новой ниши / категории
+                    </label>
+                    <input
+                      id="tz-custom-cat"
+                      type="text"
+                      value={input.customCategoryName}
+                      onChange={(e) => onChangeInput({ ...input, customCategoryName: e.target.value })}
+                      placeholder="Например, Нутри-снеки без сахара"
+                      className="mt-1 w-full rounded border border-neutral-300 bg-white px-3 py-2 text-xs text-neutral-900 focus:border-teal-700 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="tz-ref-cat" className="block text-xs font-semibold text-neutral-700">
+                      Ближайшая категория-ориентир (для экономики)
+                    </label>
+                    <select
+                      id="tz-ref-cat"
+                      value={input.referenceCategory}
+                      onChange={(e) => onChangeInput({ ...input, referenceCategory: e.target.value })}
+                      className="mt-1 w-full rounded border border-neutral-300 bg-white px-3 py-2 text-xs text-neutral-900 focus:border-teal-700 focus:outline-none"
+                    >
+                      <option value="">Без ориентира</option>
+                      {categories.map((cat) => (
+                        <option key={cat} value={cat}>
+                          {cat}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </>
+              )}
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
@@ -222,24 +434,10 @@ export function LaunchEvaluatorView({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label htmlFor="tz-geo" className="block text-xs font-semibold text-neutral-700">
-                    География (план)
-                  </label>
-                  <input
-                    id="tz-geo"
-                    type="text"
-                    value={input.geo}
-                    onChange={(e) => onChangeInput({ ...input, geo: e.target.value })}
-                    placeholder="Регионы / города"
-                    className="mt-1 w-full rounded border border-neutral-300 bg-white px-3 py-2 text-sm text-neutral-900 focus:border-teal-700 focus:outline-none"
-                  />
-                </div>
-
-                <div>
+              <div className="grid grid-cols-3 gap-2.5">
+                <div className="col-span-1">
                   <label htmlFor="tz-price" className="block text-xs font-semibold text-neutral-700">
-                    Цена полки, ₽
+                    Цена, ₽
                   </label>
                   <input
                     id="tz-price"
@@ -248,7 +446,37 @@ export function LaunchEvaluatorView({
                     step={1}
                     value={input.price || ''}
                     onChange={(e) => onChangeInput({ ...input, price: Number(e.target.value) || 0 })}
-                    className="mt-1 w-full rounded border border-neutral-300 bg-white px-3 py-2 font-mono text-sm text-neutral-900 tabular-nums focus:border-teal-700 focus:outline-none"
+                    className="mt-1 w-full rounded border border-neutral-300 bg-white px-2.5 py-2 font-mono text-xs text-neutral-900 tabular-nums focus:border-teal-700 focus:outline-none"
+                  />
+                </div>
+
+                <div className="col-span-1">
+                  <label htmlFor="tz-margin-plan" className="block text-xs font-semibold text-neutral-700">
+                    Маржа, %
+                  </label>
+                  <input
+                    id="tz-margin-plan"
+                    type="number"
+                    min={0}
+                    max={95}
+                    step={1}
+                    value={input.targetMarginRate || ''}
+                    onChange={(e) => onChangeInput({ ...input, targetMarginRate: Number(e.target.value) || 0 })}
+                    className="mt-1 w-full rounded border border-neutral-300 bg-white px-2.5 py-2 font-mono text-xs text-neutral-900 tabular-nums focus:border-teal-700 focus:outline-none"
+                  />
+                </div>
+
+                <div className="col-span-1">
+                  <label htmlFor="tz-geo" className="block text-xs font-semibold text-neutral-700">
+                    Регион
+                  </label>
+                  <input
+                    id="tz-geo"
+                    type="text"
+                    value={input.geo}
+                    onChange={(e) => onChangeInput({ ...input, geo: e.target.value })}
+                    placeholder="Москва"
+                    className="mt-1 w-full rounded border border-neutral-300 bg-white px-2.5 py-2 text-xs text-neutral-900 focus:border-teal-700 focus:outline-none"
                   />
                 </div>
               </div>
@@ -275,7 +503,7 @@ export function LaunchEvaluatorView({
             </div>
             {savedScenarios.length === 0 ? (
               <p className="mt-2 text-xs text-neutral-500">
-                Сохраняйте варианты ТЗ, чтобы быстро сравнивать разные категории, охват и цены.
+                Сохраняйте варианты ТЗ, чтобы сравнивать разные придуманные продукты, охват и цены.
               </p>
             ) : (
               <ul className="mt-3 divide-y divide-neutral-200">
@@ -290,12 +518,13 @@ export function LaunchEvaluatorView({
                         {sc.name || 'Без названия'}
                       </div>
                       <div className="mt-0.5 truncate text-[11px] text-neutral-500">
-                        {sc.category || 'Новая категория'} · {formatInt(sc.stores)} тт · {formatRubles(sc.price)}
+                        {sc.mode === 'novel' ? sc.customCategoryName || 'Новая ниша' : sc.category} ·{' '}
+                        {formatInt(sc.stores)} тт · {formatRubles(sc.price)}
                       </div>
                     </button>
                     <div className="flex shrink-0 items-center gap-2">
                       <span className="font-mono text-xs font-semibold text-teal-800 tabular-nums">
-                        {sc.score == null ? '—' : formatPercent(sc.score)}
+                        {sc.score == null ? 'Тест' : formatPercent(sc.score)}
                       </span>
                       <button
                         type="button"
@@ -316,39 +545,89 @@ export function LaunchEvaluatorView({
         <section className="min-w-0 space-y-4">
           <div className="border border-neutral-200 bg-white p-5">
             <div className="flex flex-wrap items-start justify-between gap-3 border-b border-neutral-200 pb-4">
-              <div>
+              <div className="min-w-0 flex-1">
                 <h2 className="text-xl font-bold text-neutral-900">
-                  {input.name.trim() || 'Оценка новой позиции ТЗ'}
+                  {input.name.trim() || 'Новый придуманный продукт (введите название)'}
                 </h2>
-                <p className="mt-1 text-xs text-neutral-600 tabular-nums">
+                {input.conceptNote && <p className="mt-1 text-xs text-neutral-600">{input.conceptNote}</p>}
+                <p className="mt-1 text-xs text-neutral-500 tabular-nums">
                   План: {input.season} · {input.geo || 'география не задана'} ·{' '}
                   {input.stores > 0 ? `${formatInt(input.stores)} тт` : 'масштаб не задан'} ·{' '}
-                  {input.price > 0 ? formatRubles(input.price) : 'цена не задана'}
+                  {input.price > 0 ? formatRubles(input.price) : 'цена не задана'} · Целевая маржа:{' '}
+                  {input.targetMarginRate > 0 ? `${input.targetMarginRate}%` : 'не задана'}
                 </p>
               </div>
-              <div
-                className={`inline-flex items-center gap-1.5 border px-2.5 py-1 text-xs font-semibold ${
-                  result.adequate
-                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                    : 'border-amber-300 bg-amber-50 text-amber-900'
-                }`}
-              >
-                {result.adequate ? (
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                ) : (
-                  <AlertTriangle className="h-3.5 w-3.5" />
-                )}
-                {result.adequate ? 'Есть исторические аналоги' : 'Недостаточно близких аналогов'}
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onCopyTestLink}
+                  className="no-print inline-flex items-center gap-1.5 rounded border border-neutral-300 bg-white px-2.5 py-1 text-xs font-medium text-neutral-700 hover:bg-neutral-50"
+                >
+                  {copiedLink ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-700" />
+                      Ссылка скопирована
+                    </>
+                  ) : (
+                    <>
+                      <Link2 className="h-3.5 w-3.5" />
+                      Ссылка на тест этого ТЗ
+                    </>
+                  )}
+                </button>
+                <div
+                  className={`inline-flex items-center gap-1.5 border px-2.5 py-1 text-xs font-semibold ${
+                    result.adequate
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      : 'border-amber-300 bg-amber-50 text-amber-900'
+                  }`}
+                >
+                  {result.adequate ? (
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                  ) : (
+                    <AlertTriangle className="h-3.5 w-3.5" />
+                  )}
+                  {result.isNovelMode
+                    ? 'Принципиально новый продукт'
+                    : result.adequate
+                    ? 'Есть исторические аналоги'
+                    : 'Недостаточно близких аналогов'}
+                </div>
               </div>
             </div>
 
             {!result.hasHistory ? (
-              <div className="mt-5 border border-dashed border-neutral-300 bg-neutral-50 p-6 text-sm text-neutral-700">
-                <p className="font-semibold text-neutral-900">Модель отказалась от оценки (нет аналогов)</p>
-                <p className="mt-1.5 text-xs leading-relaxed text-neutral-600">
-                  Для принципиально нового продукта или неизвестной категории отсутствует сопоставимая история.
-                  Рекомендуется экспертный разбор команды и ограниченный пилотный тест на небольшой выборке точек.
-                </p>
+              <div className="mt-5 space-y-4">
+                <div className="border border-dashed border-neutral-300 bg-neutral-50 p-6 text-sm text-neutral-700">
+                  <p className="font-semibold text-neutral-900">
+                    Честный отказ модели от ML-скоринга (прямых аналогов нет)
+                  </p>
+                  <p className="mt-1.5 text-xs leading-relaxed text-neutral-600">
+                    Для принципиально нового продукта или неизвестной категории отсутствует сопоставимая история. По
+                    требованию кейса инструмент не додумывает вероятность успеха. Выберите «Ближайшую
+                    категорию-ориентир» слева, чтобы увидеть косвенные финансовые диапазоны, либо запустите ограниченный
+                    пилот на 30–120 магазинах.
+                  </p>
+                </div>
+
+                <div className="border border-neutral-200 p-4">
+                  <h3 className="text-sm font-semibold text-neutral-900">Риски и параметры пилотного запуска</h3>
+                  <ul className="mt-3 space-y-2.5">
+                    {result.risks.map((r) => (
+                      <li key={r.title} className="flex items-start gap-2 text-xs">
+                        {r.severity === 'warn' ? (
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" />
+                        ) : (
+                          <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-neutral-400" />
+                        )}
+                        <div>
+                          <div className="font-semibold text-neutral-800">{r.title}</div>
+                          <div className="text-[11px] leading-relaxed text-neutral-600">{r.detail}</div>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
               </div>
             ) : (
               <div className="mt-4 space-y-5">
@@ -356,15 +635,19 @@ export function LaunchEvaluatorView({
                   <div className="border border-neutral-200 bg-neutral-50/70 p-4">
                     <div className="text-xs font-medium text-neutral-500">ML-оценка прокси (61–90 дн.)</div>
                     <div className="mt-1.5 font-mono text-3xl font-bold text-teal-800 tabular-nums">
-                      {result.score == null ? '—' : formatPercent(result.score)}
+                      {result.score == null ? 'Отказ' : formatPercent(result.score)}
                     </div>
                     <div className="mt-1.5 text-[11px] text-neutral-500">
-                      Не вероятность попадания в основной ассортимент (&gt;90 дн.).
+                      {result.isNovelMode
+                        ? 'Для новой ниши ML-вероятность не рассчитывается.'
+                        : 'Не вероятность попадания в основной ассортимент (>90 дн.).'}
                     </div>
                   </div>
 
                   <div className="border border-neutral-200 bg-neutral-50/70 p-4">
-                    <div className="text-xs font-medium text-neutral-500">Медианная выручка аналогов</div>
+                    <div className="text-xs font-medium text-neutral-500">
+                      {result.isNovelMode ? 'Выручка ориентира (90 дн.)' : 'Медианная выручка аналогов'}
+                    </div>
                     <div className="mt-1.5 font-mono text-2xl font-bold text-neutral-900 tabular-nums">
                       {formatMoney(result.revenueMedian)}
                     </div>
@@ -374,7 +657,9 @@ export function LaunchEvaluatorView({
                   </div>
 
                   <div className="border border-neutral-200 bg-neutral-50/70 p-4">
-                    <div className="text-xs font-medium text-neutral-500">Медианная маржа аналогов</div>
+                    <div className="text-xs font-medium text-neutral-500">
+                      {result.isNovelMode ? 'Маржа ориентира' : 'Медианная маржа аналогов'}
+                    </div>
                     <div className="mt-1.5 font-mono text-2xl font-bold text-neutral-900 tabular-nums">
                       {formatMoney(result.marginMedian)}
                     </div>
@@ -475,7 +760,9 @@ export function LaunchEvaluatorView({
                     </p>
                     {result.factors.length === 0 ? (
                       <p className="mt-3 text-xs text-neutral-600">
-                        Оценка не рассчитана из-за малого числа точных аналогов; требуется экспертная проверка.
+                        {result.isNovelMode
+                          ? 'Для принципиально нового продукта модель не использует исторические коэффициенты.'
+                          : 'Оценка не рассчитана из-за малого числа точных аналогов; требуется экспертная проверка.'}
                       </p>
                     ) : (
                       <div className="mt-3 space-y-3">
@@ -509,7 +796,7 @@ export function LaunchEvaluatorView({
                       </div>
                     )}
                     <p className="mt-3 border-t border-neutral-200 pt-2 text-[11px] text-neutral-500">
-                      Коэффициенты отражают корреляции когорты 2026 г. и не являются причинным эффектом.
+                      Коэффициенты отражают корреляции когорты и не являются причинным эффектом.
                     </p>
                   </div>
 
@@ -538,7 +825,7 @@ export function LaunchEvaluatorView({
                     <div>
                       <h3 className="text-sm font-semibold text-neutral-900">Похожие исторические SKU</h3>
                       <p className="text-xs text-neutral-500">
-                        Приоритет совпадения группы, затем направления и слов названия. Нажмите строку для траектории
+                        Сопоставление по группе, направлению и словам названия / концепции. Нажмите строку для траектории
                         30/60/90 дн.
                       </p>
                     </div>

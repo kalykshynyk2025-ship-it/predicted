@@ -1,7 +1,6 @@
 import { useMemo, useState } from 'react';
 import { ArrowDownUp, ChevronLeft, ChevronRight, Search } from 'lucide-react';
 import {
-  SKU_ROWS,
   formatDec1,
   formatInt,
   formatMoney,
@@ -12,6 +11,7 @@ import {
 import type { AbcTier, SkuRecord } from '../types/launch';
 
 interface SkuCatalogViewProps {
+  rows: SkuRecord[];
   onSelectSku: (sku: SkuRecord) => void;
 }
 
@@ -19,7 +19,7 @@ type SortField = 'revenue' | 'rate' | 'stores' | 'rating';
 
 const PAGE_SIZE = 25;
 
-export function SkuCatalogView({ onSelectSku }: SkuCatalogViewProps) {
+export function SkuCatalogView({ rows, onSelectSku }: SkuCatalogViewProps) {
   const [query, setQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('');
   const [abcFilter, setAbcFilter] = useState<'' | AbcTier>('');
@@ -28,11 +28,11 @@ export function SkuCatalogView({ onSelectSku }: SkuCatalogViewProps) {
   const [sortDir, setSortDir] = useState<'desc' | 'asc'>('desc');
   const [page, setPage] = useState(1);
 
-  const categories = useMemo(() => getCategories(), []);
+  const categories = useMemo(() => getCategories(rows), [rows]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const list = SKU_ROWS.filter((r) => {
+    const list = rows.filter((r) => {
       if (categoryFilter && r.category !== categoryFilter) return false;
       if (abcFilter && r.abc !== abcFilter) return false;
       if (targetFilter === '1' && r.target !== 1) return false;
@@ -53,7 +53,7 @@ export function SkuCatalogView({ onSelectSku }: SkuCatalogViewProps) {
       const bv = b[sortBy] ?? -1;
       return (av - bv) * mult || a.id - b.id;
     });
-  }, [query, categoryFilter, abcFilter, targetFilter, sortBy, sortDir]);
+  }, [rows, query, categoryFilter, abcFilter, targetFilter, sortBy, sortDir]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -79,11 +79,12 @@ export function SkuCatalogView({ onSelectSku }: SkuCatalogViewProps) {
           <div>
             <h2 className="text-base font-semibold text-neutral-900">Каталог зрелых SKU (окно 90 дн. закрыто)</h2>
             <p className="mt-0.5 text-xs text-neutral-500">
-              Полная база из 2 064 позиций 2026 года. Нажмите любую строку, чтобы открыть траекторию 30 → 60 → 90 дн.
+              Активная база из {formatInt(rows.length)} позиций. Нажмите любую строку, чтобы открыть траекторию 30 → 60 → 90 дн.
             </p>
           </div>
           <div className="font-mono text-xs text-neutral-600 tabular-nums">
-            Найдено: <span className="font-semibold text-neutral-900">{formatInt(filtered.length)}</span> из 2 064
+            Найдено: <span className="font-semibold text-neutral-900">{formatInt(filtered.length)}</span> из{' '}
+            {formatInt(rows.length)}
           </div>
         </div>
 

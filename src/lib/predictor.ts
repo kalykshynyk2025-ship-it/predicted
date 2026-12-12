@@ -7,12 +7,13 @@ import type {
   FactorContribution,
   LaunchDataset,
   LaunchInput,
+  ModelCoefficients,
   RiskItem,
   SkuRecord,
 } from '../types/launch';
 
 export const DATASET = rawDataset as unknown as LaunchDataset;
-export const SKU_ROWS: SkuRecord[] = DATASET.rows;
+export const DEFAULT_SKU_ROWS: SkuRecord[] = DATASET.rows;
 
 const intFormatter = new Intl.NumberFormat('ru-RU', {
   maximumFractionDigits: 0,
@@ -91,23 +92,57 @@ export function mean(values: Array<number | null | undefined>): number | null {
 }
 
 export function uniqueSorted(values: string[]): string[] {
-  return [...new Set(values)].sort((a, b) => a.localeCompare(b, 'ru'));
+  return [...new Set(values.filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ru'));
 }
 
-export function getCategories(): string[] {
-  return uniqueSorted(SKU_ROWS.map((r) => r.category));
+export function getCategories(rows: SkuRecord[] = DEFAULT_SKU_ROWS): string[] {
+  return uniqueSorted(rows.map((r) => r.category));
 }
 
-export function getGroupsForCategory(category: string): string[] {
+export function getGroupsForCategory(category: string, rows: SkuRecord[] = DEFAULT_SKU_ROWS): string[] {
   if (!category) return [];
-  return uniqueSorted(SKU_ROWS.filter((r) => r.category === category).map((r) => r.group));
+  return uniqueSorted(rows.filter((r) => r.category === category).map((r) => r.group));
 }
 
-export function getWaysForSelection(category: string, group: string): string[] {
+export function getWaysForSelection(
+  category: string,
+  group: string,
+  rows: SkuRecord[] = DEFAULT_SKU_ROWS
+): string[] {
   if (!category) return [];
   return uniqueSorted(
-    SKU_ROWS.filter((r) => r.category === category && (!group || r.group === group)).map((r) => r.way)
+    rows.filter((r) => r.category === category && (!group || r.group === group)).map((r) => r.way)
   );
+}
+
+export function buildEmpiricalCoefficients(rows: SkuRecord[]): ModelCoefficients {
+  if (rows.length === 0) return DATASET.coef;
+  const globalRate = Math.min(0.98, Math.max(0.02, mean(rows.map((r) => r.target)) ?? 0.748));
+  const intercept = Math.log(globalRate / (1 - globalRate));
+
+  const smoothedDelta = (subset: SkuRecord[]) => {
+    const pos = subset.reduce((s, r) => s + r.target, 0);
+    const smoothed = (pos + 5 * globalRate) / (subset.length + 5);
+    const clipped = Math.min(0.98, Math.max(0.02, smoothed));
+    return Math.log(clipped / (1 - clipped)) - intercept;
+  };
+
+  const cat: Record<string, number> = {};
+  for (const c of getCategories(rows)) {
+    cat[c] = smoothedDelta(rows.filter((r) => r.category === c));
+  }
+
+  const group: Record<string, number> = {};
+  for (const g of uniqueSorted(rows.map((r) => r.group))) {
+    group[g] = smoothedDelta(rows.filter((r) => r.group === g)) * 0.55;
+  }
+
+  const way: Record<string, number> = {};
+  for (const w of uniqueSorted(rows.map((r) => r.way))) {
+    way[w] = smoothedDelta(rows.filter((r) => r.way === w)) * 0.35;
+  }
+
+  return { cat, group, way, intercept };
 }
 
 function tokenize(text: string): Set<string> {
@@ -127,8 +162,114 @@ function jaccardSimilarity(a: string, b: string): number {
   return intersection / Math.max(1, unionSize);
 }
 
-export function evaluateLaunch(input: LaunchInput): EvaluationResult {
-  const categoryRows = SKU_ROWS.filter((r) => r.category === input.category);
+export function evaluateLaunch(
+  input: LaunchInput,
+  rows: SkuRecord[] = DEFAULT_SKU_ROWS,
+  coef: ModelCoefficients = DATASET.coef
+): EvaluationResult {
+  const isNovelMode = input.mode === 'novel';
+
+  if (isNovelMode) {
+    const refRows = input.referenceCategory ? rows.filter((r) => r.category === input.referenceCategory) : [];
+    const analogs: AnalogSku[] = (refRows.length > 0 ? refRows : rows)
+      .map((r) => ({
+        ...r,
+        sim: jaccardSimilarity(`${input.name} ${input.conceptNote}`, r.name) + (r.category === input.referenceCategory ? 0.5 : 0),
+      }))
+      .filter((r) => r.sim > 0 || refRows.length > 0)
+      .sort((a, b) => b.sim - a.sim || b.revenue - a.revenue)
+      .slice(0, 6);
+
+    const buildTrajectory = (subset: SkuRecord[]) => ({
+      count: subset.length,
+      r30: median(subset.map((r) => r.r30)),
+      r60: median(subset.map((r) => r.r60)),
+      r90: median(subset.map((r) => r.revenue)),
+    });
+
+    const abcCounts: Record<AbcTier, number> = { A: 0, B: 0, C: 0 };
+    for (const r of refRows) abcCounts[r.abc] += 1;
+
+    const posRef = refRows.filter((r) => r.target === 1);
+    const negRef = refRows.filter((r) => r.target === 0);
+
+    const storesQ1 = quantile(refRows.map((r) => r.stores), 0.25);
+    const storesQ3 = quantile(refRows.map((r) => r.stores), 0.75);
+    const priceQ1 = quantile(refRows.map((r) => r.price), 0.25);
+    const priceQ3 = quantile(refRows.map((r) => r.price), 0.75);
+
+    const risks: RiskItem[] = [
+      {
+        severity: 'warn',
+        title: 'Принципиально новый продукт — прямой истории нет',
+        detail:
+          'Согласно ограничению кейса, ML-модель не вычисляет вероятность успеха, если продукт открывает новую нишу без прямых аналогов.',
+      },
+      {
+        severity: 'info',
+        title: 'Требуется проверка юнит-экономики и гипотезы спроса',
+        detail:
+          input.targetMarginRate > 0
+            ? `Целевая маржа ТЗ: ${input.targetMarginRate}%. Проверьте себестоимость, сроки годности и списания на малом тесте.`
+            : 'Зафиксируйте целевую маржу и допустимую долю списаний до старта пилота.',
+      },
+    ];
+
+    if (input.stores > 300) {
+      risks.push({
+        severity: 'warn',
+        title: 'Высокий плановый масштаб для первого теста новинки',
+        detail: `Задано ${formatInt(input.stores)} тт. Для принципиально нового продукта безопаснее начать с пилота 30–120 тт в 1–2 кластерах.`,
+      });
+    }
+
+    if (refRows.length > 0 && input.price > 0 && priceQ1 !== null && priceQ3 !== null && (input.price < priceQ1 || input.price > priceQ3)) {
+      risks.push({
+        severity: 'warn',
+        title: 'Цена вне диапазона выбранного ценового ориентира',
+        detail: `Задано ${formatRubles(input.price)} при IQR ориентира «${input.referenceCategory}» ${formatInt(priceQ1)}–${formatInt(priceQ3)} ₽.`,
+      });
+    }
+
+    return {
+      adequate: false,
+      groupValid: false,
+      hasHistory: refRows.length > 0,
+      isNovelMode: true,
+      scopeLabel: refRows.length > 0 ? `косвенный ориентир: ${input.referenceCategory}` : 'прямых аналогов нет',
+      poolSize: refRows.length,
+      categorySize: refRows.length,
+      groupSize: 0,
+      score: null,
+      logitZ: coef.intercept,
+      intercept: coef.intercept,
+      observedTargetShare: refRows.length > 0 ? mean(refRows.map((r) => r.target)) : null,
+      revenueMedian: median(refRows.map((r) => r.revenue)),
+      revenueQ1: quantile(refRows.map((r) => r.revenue), 0.25),
+      revenueQ3: quantile(refRows.map((r) => r.revenue), 0.75),
+      marginMedian: median(refRows.map((r) => r.margin)),
+      marginRateMedian: median(refRows.map((r) => r.rate)),
+      storesQ1,
+      storesQ3,
+      priceQ1,
+      priceQ3,
+      abcCounts,
+      trajectoryAll: buildTrajectory(refRows),
+      trajectoryPositive: buildTrajectory(posRef),
+      trajectoryNegative: buildTrajectory(negRef),
+      factors: [],
+      risks,
+      analogs,
+      recommendation: {
+        tier: 'abstain',
+        headline: 'Пилотный запуск малым охватом + экспертная оценка',
+        action:
+          'Историческая ML-оценка отключена осознанно. Запустите пилот в 30–120 магазинах на 30–60 дней с замером повторных покупок, отзывов и списаний перед масштабированием.',
+      },
+    };
+  }
+
+  const categoryRows = rows.filter((r) => r.category === input.category);
   const groupRows = categoryRows.filter((r) => r.group === input.group && r.way === input.way);
 
   const groupValid = groupRows.length >= 5;
@@ -142,13 +283,14 @@ export function evaluateLaunch(input: LaunchInput): EvaluationResult {
       adequate: false,
       groupValid: false,
       hasHistory: false,
+      isNovelMode: false,
       scopeLabel: 'история отсутствует',
       poolSize: 0,
       categorySize: 0,
       groupSize: 0,
       score: null,
-      logitZ: DATASET.coef.intercept,
-      intercept: DATASET.coef.intercept,
+      logitZ: coef.intercept,
+      intercept: coef.intercept,
       observedTargetShare: null,
       revenueMedian: null,
       revenueQ1: null,
@@ -169,7 +311,7 @@ export function evaluateLaunch(input: LaunchInput): EvaluationResult {
           severity: 'warn',
           title: 'Отсутствует сопоставимая история',
           detail:
-            'Для выбранной новой категории нет зрелых исторических SKU. Модель отказывается от оценки согласно ограничению кейса.',
+            'Для выбранной категории нет зрелых исторических SKU. Модель отказывается от оценки согласно ограничению кейса.',
         },
         {
           severity: 'info',
@@ -186,10 +328,10 @@ export function evaluateLaunch(input: LaunchInput): EvaluationResult {
     };
   }
 
-  const catCoef = DATASET.coef.cat[input.category] || 0;
-  const groupCoef = DATASET.coef.group[input.group] || 0;
-  const wayCoef = DATASET.coef.way[input.way] || 0;
-  const logitZ = DATASET.coef.intercept + catCoef + groupCoef + wayCoef;
+  const catCoef = coef.cat[input.category] || 0;
+  const groupCoef = coef.group[input.group] || 0;
+  const wayCoef = coef.way[input.way] || 0;
+  const logitZ = coef.intercept + catCoef + groupCoef + wayCoef;
   const score = adequate ? 1 / (1 + Math.exp(-logitZ)) : null;
 
   const revenueMedian = median(pool.map((r) => r.revenue));
@@ -212,17 +354,17 @@ export function evaluateLaunch(input: LaunchInput): EvaluationResult {
   const posPool = pool.filter((r) => r.target === 1);
   const negPool = pool.filter((r) => r.target === 0);
 
-  const buildTrajectory = (rows: SkuRecord[]) => ({
-    count: rows.length,
-    r30: median(rows.map((r) => r.r30)),
-    r60: median(rows.map((r) => r.r60)),
-    r90: median(rows.map((r) => r.revenue)),
+  const buildTrajectory = (subset: SkuRecord[]) => ({
+    count: subset.length,
+    r30: median(subset.map((r) => r.r30)),
+    r60: median(subset.map((r) => r.r60)),
+    r90: median(subset.map((r) => r.revenue)),
   });
 
   const analogs: AnalogSku[] = categoryRows
     .map((r) => ({
       ...r,
-      sim: 3 * Number(r.group === input.group) + 1 * Number(r.way === input.way) + jaccardSimilarity(input.name, r.name),
+      sim: 3 * Number(r.group === input.group) + 1 * Number(r.way === input.way) + jaccardSimilarity(`${input.name} ${input.conceptNote}`, r.name),
     }))
     .sort((a, b) => b.sim - a.sim || a.id - b.id)
     .slice(0, 8);
@@ -266,12 +408,12 @@ export function evaluateLaunch(input: LaunchInput): EvaluationResult {
   risks.push({
     severity: 'info',
     title: 'Отсутствует региональная разбивка и доступность на полке',
-    detail: 'В данных 2026 года нет плановой географии до запуска, магазинодней и фактов out-of-stock.',
+    detail: 'В данных нет плановой географии до запуска, магазинодней и фактов out-of-stock.',
   });
   risks.push({
     severity: 'info',
     title: 'Сезонность не включена в ML-коэффициенты',
-    detail: 'По полю establishment_season в зрелой выборке осень представлена одним SKU (n=1), многолетней истории нет.',
+    detail: 'По полю establishment_season в базовой выборке осень представлена одним SKU (n=1), многолетней истории нет.',
   });
 
   const factors: FactorContribution[] = adequate
@@ -313,13 +455,14 @@ export function evaluateLaunch(input: LaunchInput): EvaluationResult {
     adequate,
     groupValid,
     hasHistory: true,
+    isNovelMode: false,
     scopeLabel,
     poolSize: pool.length,
     categorySize: categoryRows.length,
     groupSize: groupRows.length,
     score,
     logitZ,
-    intercept: DATASET.coef.intercept,
+    intercept: coef.intercept,
     observedTargetShare,
     revenueMedian,
     revenueQ1,
@@ -350,17 +493,17 @@ export interface CategorySummary {
   totalRevenue: number;
 }
 
-export function getCategorySummaries(): CategorySummary[] {
-  return getCategories()
+export function getCategorySummaries(rows: SkuRecord[] = DEFAULT_SKU_ROWS): CategorySummary[] {
+  return getCategories(rows)
     .map((category) => {
-      const rows = SKU_ROWS.filter((r) => r.category === category);
+      const subset = rows.filter((r) => r.category === category);
       return {
         category,
-        count: rows.length,
-        medianRevenue: median(rows.map((r) => r.revenue)) || 0,
-        medianMarginRate: median(rows.map((r) => r.rate)) || 0,
-        targetShare: mean(rows.map((r) => r.target)) || 0,
-        totalRevenue: rows.reduce((s, r) => s + r.revenue, 0),
+        count: subset.length,
+        medianRevenue: median(subset.map((r) => r.revenue)) || 0,
+        medianMarginRate: median(subset.map((r) => r.rate)) || 0,
+        targetShare: mean(subset.map((r) => r.target)) || 0,
+        totalRevenue: subset.reduce((s, r) => s + r.revenue, 0),
       };
     })
     .sort((a, b) => b.count - a.count);

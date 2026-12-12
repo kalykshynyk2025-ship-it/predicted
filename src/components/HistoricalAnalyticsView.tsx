@@ -2,7 +2,6 @@ import { useMemo, useState } from 'react';
 import { ArrowRight, Check, Info, Lock } from 'lucide-react';
 import {
   DATA_DICTIONARY,
-  SKU_ROWS,
   formatDec1,
   formatInt,
   formatMoney,
@@ -10,21 +9,27 @@ import {
   getCategorySummaries,
   median,
 } from '../lib/predictor';
-import type { AbcTier } from '../types/launch';
+import type { AbcTier, SkuRecord } from '../types/launch';
 
 interface HistoricalAnalyticsViewProps {
+  rows: SkuRecord[];
+  isCustomDataset: boolean;
   onSelectCategoryForEstimate: (category: string) => void;
 }
 
 type CategoryMetric = 'medianRevenue' | 'medianMarginRate' | 'targetShare';
 type DictFilter = 'all' | 'pre' | 'post';
 
-export function HistoricalAnalyticsView({ onSelectCategoryForEstimate }: HistoricalAnalyticsViewProps) {
+export function HistoricalAnalyticsView({
+  rows,
+  isCustomDataset,
+  onSelectCategoryForEstimate,
+}: HistoricalAnalyticsViewProps) {
   const [catMetric, setCatMetric] = useState<CategoryMetric>('medianRevenue');
   const [showAllCats, setShowAllCats] = useState(false);
   const [dictFilter, setDictFilter] = useState<DictFilter>('all');
 
-  const categorySummaries = useMemo(() => getCategorySummaries(), []);
+  const categorySummaries = useMemo(() => getCategorySummaries(rows), [rows]);
   const visibleCats = useMemo(
     () => (showAllCats ? categorySummaries : categorySummaries.slice(0, 10)),
     [categorySummaries, showAllCats]
@@ -36,13 +41,14 @@ export function HistoricalAnalyticsView({ onSelectCategoryForEstimate }: Histori
   }, [visibleCats, catMetric]);
 
   const totals = useMemo(() => {
-    const totalRev = SKU_ROWS.reduce((s, r) => s + r.revenue, 0);
-    const totalMargin = SKU_ROWS.reduce((s, r) => s + r.margin, 0);
-    const medRate = median(SKU_ROWS.map((r) => r.rate));
-    const negMarginCount = SKU_ROWS.filter((r) => r.margin < 0).length;
+    const totalRev = rows.reduce((s, r) => s + r.revenue, 0);
+    const totalMargin = rows.reduce((s, r) => s + r.margin, 0);
+    const medRate = median(rows.map((r) => r.rate));
+    const negMarginCount = rows.filter((r) => r.margin < 0).length;
+    const targetCount = rows.filter((r) => r.target === 1).length;
 
     const abc = (['A', 'B', 'C'] as AbcTier[]).map((tier) => {
-      const subset = SKU_ROWS.filter((r) => r.abc === tier);
+      const subset = rows.filter((r) => r.abc === tier);
       const rev = subset.reduce((s, r) => s + r.revenue, 0);
       return {
         tier,
@@ -53,7 +59,7 @@ export function HistoricalAnalyticsView({ onSelectCategoryForEstimate }: Histori
     });
 
     const seasons = (['зима', 'весна', 'лето', 'осень'] as const).map((season) => {
-      const subset = SKU_ROWS.filter((r) => r.season === season);
+      const subset = rows.filter((r) => r.season === season);
       return {
         season,
         count: subset.length,
@@ -67,7 +73,7 @@ export function HistoricalAnalyticsView({ onSelectCategoryForEstimate }: Histori
       { label: '251–1000 тт', min: 251, max: 1000 },
       { label: '1001+ тт', min: 1001, max: Infinity },
     ].map((b) => {
-      const subset = SKU_ROWS.filter((r) => r.stores >= b.min && r.stores <= b.max);
+      const subset = rows.filter((r) => r.stores >= b.min && r.stores <= b.max);
       return {
         label: b.label,
         count: subset.length,
@@ -75,8 +81,8 @@ export function HistoricalAnalyticsView({ onSelectCategoryForEstimate }: Histori
       };
     });
 
-    return { totalRev, totalMargin, medRate, negMarginCount, abc, seasons, scaleBuckets };
-  }, []);
+    return { totalRev, totalMargin, medRate, negMarginCount, targetCount, abc, seasons, scaleBuckets };
+  }, [rows]);
 
   const maxSeasonRev = Math.max(...totals.seasons.map((s) => s.medRevenue), 1);
   const maxScaleRev = Math.max(...totals.scaleBuckets.map((s) => s.medRevPerStore), 1);
@@ -92,23 +98,37 @@ export function HistoricalAnalyticsView({ onSelectCategoryForEstimate }: Histori
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <div className="border border-neutral-200 bg-white p-4">
           <div className="text-xs font-medium text-neutral-500">Заведённые SKU</div>
-          <div className="mt-1 font-mono text-2xl font-bold text-neutral-900 tabular-nums">10 909</div>
-          <div className="mt-1 text-xs text-neutral-500">Полная выгрузка (вкл. служебные позиции)</div>
+          <div className="mt-1 font-mono text-2xl font-bold text-neutral-900 tabular-nums">
+            {isCustomDataset ? formatInt(rows.length) : '10 909'}
+          </div>
+          <div className="mt-1 text-xs text-neutral-500">
+            {isCustomDataset ? 'Пользовательская таблица' : 'Полная выгрузка (вкл. служебные позиции)'}
+          </div>
         </div>
         <div className="border border-neutral-200 bg-white p-4">
           <div className="text-xs font-medium text-neutral-500">Начались продажи</div>
-          <div className="mt-1 font-mono text-2xl font-bold text-neutral-900 tabular-nums">4 032</div>
-          <div className="mt-1 font-mono text-xs text-neutral-500 tabular-nums">37,0% от заведённых SKU</div>
+          <div className="mt-1 font-mono text-2xl font-bold text-neutral-900 tabular-nums">
+            {isCustomDataset ? formatInt(rows.length) : '4 032'}
+          </div>
+          <div className="mt-1 font-mono text-xs text-neutral-500 tabular-nums">
+            {isCustomDataset ? '100% загруженной выборки' : '37,0% от заведённых SKU'}
+          </div>
         </div>
         <div className="border border-neutral-200 bg-white p-4">
           <div className="text-xs font-medium text-neutral-500">Окно 90 дней закрыто</div>
-          <div className="mt-1 font-mono text-2xl font-bold text-teal-800 tabular-nums">2 064</div>
+          <div className="mt-1 font-mono text-2xl font-bold text-teal-800 tabular-nums">
+            {formatInt(rows.length)}
+          </div>
           <div className="mt-1 text-xs text-neutral-500">Зрелая база анализа и обучения</div>
         </div>
         <div className="border border-neutral-200 bg-white p-4">
           <div className="text-xs font-medium text-neutral-500">Прирост на 61–90-й день</div>
-          <div className="mt-1 font-mono text-2xl font-bold text-teal-800 tabular-nums">74,8%</div>
-          <div className="mt-1 font-mono text-xs text-neutral-500 tabular-nums">1 544 / 2 064 (прокси, не NSM)</div>
+          <div className="mt-1 font-mono text-2xl font-bold text-teal-800 tabular-nums">
+            {formatPercent(rows.length > 0 ? totals.targetCount / rows.length : 0)}
+          </div>
+          <div className="mt-1 font-mono text-xs text-neutral-500 tabular-nums">
+            {formatInt(totals.targetCount)} / {formatInt(rows.length)} (прокси, не NSM)
+          </div>
         </div>
       </div>
 
