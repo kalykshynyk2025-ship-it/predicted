@@ -39,7 +39,9 @@ export function HomeDashboardView({
   const topCategories = aggregateByCategory(rows).slice(0, 5);
   const totalRevenue = rows.reduce((s, r) => s + r.revenue, 0);
   const successCount = rows.filter((r) => r.target === 1).length;
-  const connectedExternal = externalSources.filter((s) => s.status === 'connected');
+  const connectedExternal = externalSources.filter(
+    (s) => s.status === 'connected' || s.status === 'available'
+  );
   const externalRecordsTotal = externalSources.reduce((s, src) => s + (src.records?.length || 0), 0);
 
   const readinessStatus =

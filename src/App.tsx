@@ -39,6 +39,7 @@ import {
   getActiveVersion,
   getAllExternalRecords,
   loadRepositoryState,
+  mergeFindingsIntoExternalSources,
   removeExternalSourceFromRepository,
   saveExpertAssessmentToRepository,
   saveRepositoryState,
@@ -378,7 +379,13 @@ export default function App() {
 
       setAnalysisResult(result);
       setCurrentAnalysisId(newId);
-      setRepoState((prev) => addSavedAnalysisToRepository(prev, saved));
+      setRepoState((prev) => {
+        const mergedExternal =
+          liveSearchResults.length > 0
+            ? mergeFindingsIntoExternalSources(prev, liveSearchResults)
+            : prev;
+        return addSavedAnalysisToRepository(mergedExternal, saved);
+      });
     } finally {
       setIsAnalyzing(false);
     }
@@ -529,7 +536,7 @@ export default function App() {
         {/* Sidebar (Desktop) */}
         <aside className="no-print hidden w-64 shrink-0 flex-col border-r border-emerald-950/15 bg-[#14533D] text-white lg:flex">
           <div className="border-b border-white/15 px-5 py-5">
-            <div className="text-xl font-extrabold tracking-tight text-white">ВКУСЛАБ</div>
+            <div className="text-xl font-extrabold tracking-tight text-white">ВкусЛаб</div>
             <div className="mt-1 text-[11px] leading-snug text-emerald-100/80">
               Лаборатория прогнозирования успешности новинок
             </div>
@@ -578,7 +585,7 @@ export default function App() {
             <aside className="relative z-10 flex w-72 flex-col bg-[#14533D] text-white">
               <div className="flex items-center justify-between border-b border-white/15 px-5 py-4">
                 <div>
-                  <div className="text-lg font-extrabold">ВКУСЛАБ</div>
+                  <div className="text-lg font-extrabold">ВкусЛаб</div>
                   <div className="text-[11px] text-emerald-100/80">Аналитика новинок</div>
                 </div>
                 <button
@@ -630,7 +637,7 @@ export default function App() {
                   <div className="flex items-center gap-2">
                     <span className="text-base font-bold text-gray-900">{activeNavMeta.label}</span>
                     <span className="hidden rounded bg-[#ECFDF5] px-2 py-0.5 text-[11px] font-semibold text-[#14533D] sm:inline-block">
-                      ВКУСЛАБ
+                      ВкусЛаб
                     </span>
                   </div>
                   <button
@@ -654,7 +661,11 @@ export default function App() {
                       <span>
                         Внутренняя база не загружена · подключено внешних источников:{' '}
                         <span className="font-semibold text-[#14533D]">
-                          {repoState.externalSources.filter((s) => s.status === 'connected').length}
+                          {
+                            repoState.externalSources.filter(
+                              (s) => s.status === 'connected' || s.status === 'available'
+                            ).length
+                          }
                         </span>
                       </span>
                     )}
@@ -805,7 +816,7 @@ export default function App() {
           </main>
 
           <footer className="no-print border-t border-emerald-900/15 bg-white/70 px-4 py-3 text-[11px] text-gray-500 sm:px-6">
-            ВКУСЛАБ · Лаборатория прогнозирования успешности новинок · База:{' '}
+            ВкусЛаб · Лаборатория прогнозирования успешности новинок · База:{' '}
             <span className="font-medium text-gray-800">{activeSourceLabel}</span> (
             {formatInt(activeRows.length)} SKU · внеш. {formatInt(externalRecords.length)})
           </footer>

@@ -1139,21 +1139,45 @@ export function LaunchEvaluatorView({
 
               {analysisResult.explainability.externalSourcesChecked.length > 0 && (
                 <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  {analysisResult.explainability.externalSourcesChecked.map((log) => (
-                    <div
-                      key={log.sourceId}
-                      className={`border px-3 py-2 text-[11px] ${
-                        log.status === 'ok'
-                          ? 'border-emerald-200 bg-[#ECFDF5]/60 text-emerald-950'
-                          : 'border-red-200 bg-red-50/70 text-red-900'
-                      }`}
-                    >
-                      <div className="font-semibold">
-                        {log.sourceName} · {log.status === 'ok' ? `найдено ${log.foundCount}` : 'Ошибка'}
+                  {analysisResult.explainability.externalSourcesChecked.map((log) => {
+                    const logBadge =
+                      log.statusCode === 'setup_required'
+                        ? 'Требуется настройка'
+                        : log.statusCode === 'auth_error'
+                        ? 'Ошибка авторизации'
+                        : log.statusCode === 'rate_limited'
+                        ? 'Ограничение запросов'
+                        : log.statusCode === 'format_error'
+                        ? 'Ошибка формата'
+                        : log.statusCode === 'no_results'
+                        ? 'Нет результатов'
+                        : log.statusCode === 'available'
+                        ? 'Доступен'
+                        : log.status === 'ok'
+                        ? `найдено ${log.foundCount}`
+                        : 'Ошибка соединения';
+                    const isWarn =
+                      log.statusCode === 'setup_required' ||
+                      log.statusCode === 'rate_limited' ||
+                      log.statusCode === 'no_results';
+                    return (
+                      <div
+                        key={log.sourceId}
+                        className={`border px-3 py-2 text-[11px] ${
+                          log.status === 'ok'
+                            ? 'border-emerald-200 bg-[#ECFDF5]/60 text-emerald-950'
+                            : isWarn
+                            ? 'border-amber-200 bg-amber-50/70 text-amber-950'
+                            : 'border-red-200 bg-red-50/70 text-red-900'
+                        }`}
+                      >
+                        <div className="font-semibold">
+                          {log.sourceName} · {logBadge}
+                        </div>
+                        <div className="mt-0.5 text-gray-700">{log.message}</div>
                       </div>
-                      <div className="mt-0.5 text-gray-700">{log.message}</div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 
@@ -1180,15 +1204,33 @@ export function LaunchEvaluatorView({
                         return (
                           <tr key={ext.id} className="hover:bg-[#FAF8F3]">
                             <td className="min-w-[220px] max-w-[320px] py-2.5 pr-3">
-                              <div className="font-semibold text-gray-900">{ext.name}</div>
-                              <div className="text-[11px] text-gray-500">
-                                {ext.brand || 'Бренд не указан'} · {ext.category || 'Без категории'}
-                              </div>
-                              {ext.ingredients && (
-                                <div className="mt-0.5 truncate text-[10px] text-gray-500">
-                                  Состав: {ext.ingredients}
+                              <div className="flex items-start gap-2">
+                                {ext.imageUrl && /^https?:\/\//i.test(ext.imageUrl) && (
+                                  <img
+                                    src={ext.imageUrl}
+                                    alt={ext.name}
+                                    loading="lazy"
+                                    className="h-9 w-9 shrink-0 rounded border border-gray-200 object-contain"
+                                  />
+                                )}
+                                <div className="min-w-0">
+                                  <div className="font-semibold text-gray-900">{ext.name}</div>
+                                  <div className="text-[11px] text-gray-500">
+                                    {ext.brand || 'Бренд не указан'} · {ext.category || 'Без категории'}
+                                    {ext.barcode ? ` · ШК ${ext.barcode}` : ''}
+                                  </div>
+                                  {ext.ingredients && (
+                                    <div className="mt-0.5 truncate text-[10px] text-gray-500">
+                                      Состав: {ext.ingredients}
+                                    </div>
+                                  )}
+                                  {ext.nutrition && (
+                                    <div className="mt-0.5 truncate text-[10px] text-[#14533D]">
+                                      {ext.nutrition}
+                                    </div>
+                                  )}
                                 </div>
-                              )}
+                              </div>
                             </td>
                             <td className="py-2.5 px-2">
                               <span className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-semibold ${badge.cls}`}>

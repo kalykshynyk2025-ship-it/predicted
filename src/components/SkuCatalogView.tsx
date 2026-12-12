@@ -420,12 +420,30 @@ export function SkuCatalogView({
                     return (
                       <tr key={ext.id} className="hover:bg-[#FAF8F3]">
                         <td className="min-w-[210px] py-2.5 pr-3">
-                          <div className="font-semibold text-gray-900">{ext.name}</div>
-                          <div className="text-[11px] text-gray-500">{ext.brand || 'Бренд не указан'}</div>
+                          <div className="flex items-start gap-2">
+                            {ext.imageUrl && /^https?:\/\//i.test(ext.imageUrl) && (
+                              <img
+                                src={ext.imageUrl}
+                                alt={ext.name}
+                                loading="lazy"
+                                className="h-9 w-9 shrink-0 rounded border border-gray-200 object-contain"
+                              />
+                            )}
+                            <div>
+                              <div className="font-semibold text-gray-900">{ext.name}</div>
+                              <div className="text-[11px] text-gray-500">
+                                {ext.brand || 'Бренд не указан'}
+                                {ext.barcode ? ` · Штрихкод: ${ext.barcode}` : ''}
+                              </div>
+                            </div>
+                          </div>
                         </td>
                         <td className="max-w-[300px] py-2.5 px-2 text-[11px] text-gray-600">
                           <div className="font-medium text-gray-800">{ext.category}</div>
                           <div className="truncate">{ext.ingredients || 'Состав не указан'}</div>
+                          {ext.nutrition && (
+                            <div className="truncate text-[10px] text-[#14533D]">{ext.nutrition}</div>
+                          )}
                         </td>
                         <td className="whitespace-nowrap py-2.5 px-2 text-right font-mono text-gray-700">
                           {unit.packageDisplay}

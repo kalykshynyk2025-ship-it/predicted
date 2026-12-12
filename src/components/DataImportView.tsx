@@ -15,8 +15,10 @@ import {
   Upload,
 } from 'lucide-react';
 import { formatInt, formatRubles } from '../lib/analyticsEngine';
+import { mergeExternalRecords } from '../lib/dataRepository';
 import {
   EXTERNAL_SOURCE_PRESETS,
+  GOOGLE_CUSTOM_SEARCH_ENDPOINT,
   fetchServerCapabilities,
   syncExternalSourceRecords,
   testExternalSourceConnection,
@@ -37,6 +39,7 @@ import type {
   DatabaseVersionRecord,
   DatasetFunnelStats,
   ExternalSourceConfig,
+  ExternalSourceStatus,
   ExternalSourceType,
   InferredColumnType,
   SaveMode,
@@ -72,10 +75,23 @@ const TYPE_LABELS: Record<InferredColumnType, string> = {
 
 const EXT_TYPE_LABELS: Record<ExternalSourceType, string> = {
   openfoodfacts: 'Open Food Facts API',
+  perekrestok: 'Перекрёсток (www.perekrestok.ru)',
   html_catalog: 'Страница магазина / производителя (HTML JSON-LD)',
   json_feed: 'Открытый JSON API / каталог',
   csv_feed: 'Внешний CSV / прайс-лист',
   search_api: 'Веб-поиск (Google Custom Search API)',
+};
+
+const EXT_STATUS_META: Record<ExternalSourceStatus, { label: string; cls: string; isError: boolean }> = {
+  connected: { label: 'Подключён', cls: 'bg-[#ECFDF5] text-[#14533D]', isError: false },
+  available: { label: 'Доступен', cls: 'bg-[#ECFDF5] text-[#14533D]', isError: false },
+  no_results: { label: 'Нет результатов', cls: 'bg-amber-100 text-amber-900', isError: false },
+  setup_required: { label: 'Требуется настройка', cls: 'bg-amber-100 text-amber-900', isError: true },
+  rate_limited: { label: 'Ограничение запросов', cls: 'bg-amber-100 text-amber-900', isError: true },
+  auth_error: { label: 'Ошибка авторизации', cls: 'bg-red-100 text-red-800', isError: true },
+  connection_error: { label: 'Ошибка соединения', cls: 'bg-red-100 text-red-800', isError: true },
+  format_error: { label: 'Ошибка формата', cls: 'bg-red-100 text-red-800', isError: true },
+  idle: { label: 'Не проверен', cls: 'bg-gray-200 text-gray-700', isError: false },
 };
 
 export function DataImportView({
@@ -104,8 +120,8 @@ export function DataImportView({
   const [capabilities, setCapabilities] = useState<ServerCapabilities | null>(null);
   const [extName, setExtName] = useState('');
   const [extType, setExtType] = useState<ExternalSourceType>('openfoodfacts');
-  const [extUrl, setExtUrl] = useState('https://world.openfoodfacts.org');
-  const [extQuery, setExtQuery] = useState('');
+  const [extUrl, setExtUrl] = useState('https://ru.openfoodfacts.org');
+  const [extQuery, setExtQuery] = useState('мармелад');
   const [busySourceId, setBusySourceId] = useState<string | null>(null);
   const [extNotice, setExtNotice] = useState<string | null>(null);
 
@@ -258,10 +274,35 @@ export function DataImportView({
     setStatusMsg(msg);
   };
 
+  const handleExtTypeChange = (nextType: ExternalSourceType) => {
+    setExtType(nextType);
+    if (nextType === 'search_api') {
+      setExtUrl(GOOGLE_CUSTOM_SEARCH_ENDPOINT);
+    } else if (nextType === 'perekrestok') {
+      setExtUrl('https://www.perekrestok.ru/');
+    } else if (nextType === 'openfoodfacts') {
+      setExtUrl('https://ru.openfoodfacts.org');
+      if (!extQuery) setExtQuery('мармелад');
+    } else if (
+      extUrl === GOOGLE_CUSTOM_SEARCH_ENDPOINT ||
+      extUrl === 'https://www.perekrestok.ru/' ||
+      extUrl === 'https://ru.openfoodfacts.org'
+    ) {
+      setExtUrl('');
+    }
+  };
+
   const handleAddExternalSource = (e: React.FormEvent) => {
     e.preventDefault();
     if (!extName.trim()) return;
-    if (extType !== 'search_api' && !extUrl.trim()) {
+    const effectiveUrl =
+      extType === 'search_api'
+        ? GOOGLE_CUSTOM_SEARCH_ENDPOINT
+        : extType === 'perekrestok' && !extUrl.trim()
+        ? 'https://www.perekrestok.ru/'
+        : extUrl.trim();
+
+    if (extType !== 'search_api' && !effectiveUrl) {
       setExtNotice('Укажите URL или API-адрес внешнего источника.');
       return;
     }
@@ -270,13 +311,16 @@ export function DataImportView({
       id: `ext-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       name: extName.trim(),
       type: extType,
-      url: extUrl.trim(),
+      url: effectiveUrl,
       query: extQuery.trim(),
       enabled: true,
       status: 'idle',
-      statusMessage: 'Соединение ещё не проверялось. Нажмите «Проверить» или «Обновить».',
+      statusMessage: 'Соединение ещё не проверялось. Нажмите «Проверить соединение» или «Обновить данные».',
       lastUpdatedAt: null,
       recordsCount: 0,
+      processedCount: 0,
+      errorCount: 0,
+      lastError: null,
       records: [],
     };
     onUpsertExternalSource(newSource);
@@ -296,20 +340,38 @@ export function DataImportView({
       statusMessage: 'Добавлен. Выполняется подключение...',
       lastUpdatedAt: null,
       recordsCount: 0,
+      processedCount: 0,
+      errorCount: 0,
+      lastError: null,
       records: [],
     };
     onUpsertExternalSource(newSource);
-    if (preset.url) {
-      setBusySourceId(newSource.id);
+    setBusySourceId(newSource.id);
+    try {
       const syncRes = await syncExternalSourceRecords(newSource);
-      onUpsertExternalSource({
-        ...newSource,
-        status: syncRes.ok ? 'connected' : 'error',
-        statusMessage: syncRes.message,
-        lastUpdatedAt: syncRes.fetchedAt,
-        recordsCount: syncRes.items.length,
-        records: syncRes.items,
-      });
+      if (syncRes.ok) {
+        onUpsertExternalSource({
+          ...newSource,
+          status: syncRes.statusCode,
+          statusMessage: syncRes.message,
+          lastUpdatedAt: syncRes.fetchedAt,
+          recordsCount: syncRes.items.length,
+          processedCount: syncRes.processedCount,
+          errorCount: syncRes.errorCount,
+          lastError: null,
+          records: syncRes.items,
+        });
+      } else {
+        onUpsertExternalSource({
+          ...newSource,
+          status: syncRes.statusCode,
+          statusMessage: syncRes.message,
+          processedCount: syncRes.processedCount,
+          errorCount: Math.max(1, syncRes.errorCount),
+          lastError: syncRes.message,
+        });
+      }
+    } finally {
       setBusySourceId(null);
     }
   };
@@ -319,16 +381,31 @@ export function DataImportView({
     setExtNotice(null);
     try {
       const result = await testExternalSourceConnection(src);
-      onUpsertExternalSource({
-        ...src,
-        status: result.ok ? 'connected' : 'error',
-        statusMessage: result.message,
-      });
+      if (result.ok) {
+        onUpsertExternalSource({
+          ...src,
+          status: src.records.length > 0 ? 'connected' : result.statusCode,
+          statusMessage: result.message,
+          lastError: null,
+        });
+      } else {
+        // Non-destructive: preserve previously downloaded records and lastUpdatedAt
+        onUpsertExternalSource({
+          ...src,
+          status: result.statusCode,
+          statusMessage: result.message,
+          errorCount: (src.errorCount ?? 0) + Math.max(1, result.errorCount),
+          lastError: result.message,
+        });
+      }
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Ошибка проверки соединения';
       onUpsertExternalSource({
         ...src,
-        status: 'error',
-        statusMessage: err instanceof Error ? err.message : 'Ошибка проверки соединения',
+        status: 'connection_error',
+        statusMessage: errMsg,
+        errorCount: (src.errorCount ?? 0) + 1,
+        lastError: errMsg,
       });
     } finally {
       setBusySourceId(null);
@@ -340,19 +417,38 @@ export function DataImportView({
     setExtNotice(null);
     try {
       const result = await syncExternalSourceRecords(src);
-      onUpsertExternalSource({
-        ...src,
-        status: result.ok ? 'connected' : 'error',
-        statusMessage: result.message,
-        lastUpdatedAt: result.fetchedAt,
-        recordsCount: result.items.length,
-        records: result.items,
-      });
+      if (result.ok) {
+        const mergedRecords = mergeExternalRecords(src.records || [], result.items);
+        onUpsertExternalSource({
+          ...src,
+          status: result.items.length > 0 ? 'connected' : src.records.length > 0 ? 'no_results' : result.statusCode,
+          statusMessage: result.message,
+          lastUpdatedAt: result.fetchedAt,
+          recordsCount: mergedRecords.length,
+          processedCount: (src.processedCount ?? 0) + result.processedCount,
+          errorCount: (src.errorCount ?? 0) + result.errorCount,
+          lastError: null,
+          records: mergedRecords,
+        });
+      } else {
+        // Non-destructive: preserve previously saved records when sync fails!
+        onUpsertExternalSource({
+          ...src,
+          status: result.statusCode,
+          statusMessage: result.message,
+          errorCount: (src.errorCount ?? 0) + Math.max(1, result.errorCount),
+          lastError: result.message,
+        });
+      }
     } catch (err) {
+      const errMsg =
+        err instanceof Error ? err.message : 'Ошибка получения данных из внешнего источника';
       onUpsertExternalSource({
         ...src,
-        status: 'error',
-        statusMessage: err instanceof Error ? err.message : 'Ошибка получения данных из внешнего источника',
+        status: 'connection_error',
+        statusMessage: errMsg,
+        errorCount: (src.errorCount ?? 0) + 1,
+        lastError: errMsg,
       });
     } finally {
       setBusySourceId(null);
@@ -777,6 +873,20 @@ export function DataImportView({
           </button>
           <button
             type="button"
+            onClick={() => void handleAddPresetAndConnect(EXTERNAL_SOURCE_PRESETS[1])}
+            className="inline-flex items-center gap-1.5 rounded border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium text-gray-800 hover:bg-[#FAF8F3]"
+          >
+            + Перекрёсток (perekrestok.ru)
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleAddPresetAndConnect(EXTERNAL_SOURCE_PRESETS[2])}
+            className="inline-flex items-center gap-1.5 rounded border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium text-gray-800 hover:bg-[#FAF8F3]"
+          >
+            + Google Custom Search API
+          </button>
+          <button
+            type="button"
             onClick={() => {
               setExtName('Каталог магазина / производителя');
               setExtType('html_catalog');
@@ -816,7 +926,7 @@ export function DataImportView({
           />
           <select
             value={extType}
-            onChange={(e) => setExtType(e.target.value as ExternalSourceType)}
+            onChange={(e) => handleExtTypeChange(e.target.value as ExternalSourceType)}
             className="rounded border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-gray-900"
           >
             {(Object.keys(EXT_TYPE_LABELS) as ExternalSourceType[]).map((t) => (
@@ -828,16 +938,19 @@ export function DataImportView({
           <input
             type="url"
             required={extType !== 'search_api'}
-            value={extUrl}
+            readOnly={extType === 'search_api'}
+            value={extType === 'search_api' ? GOOGLE_CUSTOM_SEARCH_ENDPOINT : extUrl}
             onChange={(e) => setExtUrl(e.target.value)}
             placeholder="https://... (адрес каталога или API)"
-            className="rounded border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-gray-900"
+            className={`rounded border border-gray-300 px-2.5 py-1.5 text-xs ${
+              extType === 'search_api' ? 'bg-gray-100 text-gray-600' : 'bg-white text-gray-900'
+            }`}
           />
           <input
             type="text"
             value={extQuery}
             onChange={(e) => setExtQuery(e.target.value)}
-            placeholder="Поисковый запрос (напр. колбаса)"
+            placeholder="Поисковый запрос (напр. мармелад)"
             className="rounded border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-gray-900"
           />
           <button
@@ -864,6 +977,7 @@ export function DataImportView({
           ) : (
             externalSources.map((src) => {
               const isBusy = busySourceId === src.id;
+              const statusMeta = EXT_STATUS_META[src.status] || EXT_STATUS_META.idle;
               return (
                 <div key={src.id} className="border border-gray-200 bg-[#FAF8F3]/40 p-4 text-xs">
                   <div className="flex flex-wrap items-start justify-between gap-3">
@@ -871,26 +985,16 @@ export function DataImportView({
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-sm font-semibold text-gray-900">{src.name}</span>
                         <span
-                          className={`rounded px-2 py-0.5 font-mono text-[10px] font-semibold ${
-                            src.status === 'connected'
-                              ? 'bg-[#ECFDF5] text-[#14533D]'
-                              : src.status === 'error'
-                              ? 'bg-red-100 text-red-800'
-                              : 'bg-gray-200 text-gray-700'
-                          }`}
+                          className={`rounded px-2 py-0.5 font-mono text-[10px] font-semibold ${statusMeta.cls}`}
                         >
-                          {src.status === 'connected'
-                            ? 'Подключён'
-                            : src.status === 'error'
-                            ? 'Ошибка соединения'
-                            : 'Не проверен'}
+                          {statusMeta.label}
                         </span>
                         <span className="text-[11px] text-gray-500">{EXT_TYPE_LABELS[src.type]}</span>
                       </div>
                       <div className="mt-1 truncate font-mono text-[11px] text-gray-600">
                         Адрес: {src.url || 'Серверный API'} {src.query ? `· Запрос: «${src.query}»` : ''}
                       </div>
-                      <div className="mt-1 flex flex-wrap gap-3 text-[11px] text-gray-600">
+                      <div className="mt-1 flex flex-wrap gap-3 text-[11px] text-gray-600 tabular-nums">
                         <span>
                           Обновлено:{' '}
                           {src.lastUpdatedAt ? new Date(src.lastUpdatedAt).toLocaleString('ru-RU') : 'ещё не загружалось'}
@@ -898,14 +1002,29 @@ export function DataImportView({
                         <span className="font-mono font-semibold text-gray-900">
                           Записей получено: {formatInt(src.recordsCount)}
                         </span>
+                        <span className="font-mono text-gray-700">
+                          Обработано: {formatInt(src.processedCount ?? 0)}
+                        </span>
+                        <span
+                          className={`font-mono ${
+                            (src.errorCount ?? 0) > 0 ? 'font-semibold text-red-700' : 'text-gray-600'
+                          }`}
+                        >
+                          Ошибок: {formatInt(src.errorCount ?? 0)}
+                        </span>
                       </div>
                       <div
                         className={`mt-1.5 text-[11px] ${
-                          src.status === 'error' ? 'font-medium text-red-700' : 'text-gray-700'
+                          statusMeta.isError ? 'font-medium text-red-700' : 'text-gray-700'
                         }`}
                       >
                         {src.statusMessage}
                       </div>
+                      {src.lastError && src.lastError !== src.statusMessage && (
+                        <div className="mt-1 text-[11px] font-medium text-red-700">
+                          Последняя причина ошибки: {src.lastError}
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
@@ -957,24 +1076,41 @@ export function DataImportView({
                         {src.records.slice(0, 4).map((item) => {
                           const unit = computeUnitPrices(item.price, item.packageSize, item.packageUnit);
                           return (
-                            <div key={item.id} className="border border-gray-200 bg-white p-2 text-[11px]">
-                              <div className="flex items-start justify-between gap-2">
-                                <span className="font-semibold text-gray-900">{item.name}</span>
-                                {item.sourceUrl && (
-                                  <a
-                                    href={item.sourceUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="shrink-0 text-[#14533D] hover:underline"
-                                    title="Открыть источник"
-                                  >
-                                    <ExternalLink className="h-3 w-3" />
-                                  </a>
+                            <div key={item.id} className="flex gap-2.5 border border-gray-200 bg-white p-2 text-[11px]">
+                              {item.imageUrl && /^https?:\/\//i.test(item.imageUrl) && (
+                                <img
+                                  src={item.imageUrl}
+                                  alt={item.name}
+                                  loading="lazy"
+                                  className="h-10 w-10 shrink-0 rounded border border-gray-200 object-contain"
+                                />
+                              )}
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-start justify-between gap-2">
+                                  <span className="font-semibold text-gray-900">{item.name}</span>
+                                  {item.sourceUrl && (
+                                    <a
+                                      href={item.sourceUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="shrink-0 text-[#14533D] hover:underline"
+                                      title="Открыть источник"
+                                    >
+                                      <ExternalLink className="h-3 w-3" />
+                                    </a>
+                                  )}
+                                </div>
+                                <div className="mt-0.5 text-gray-500">
+                                  {item.brand ? `${item.brand} · ` : ''}
+                                  {item.category} · Фасовка: {unit.packageDisplay}
+                                  {item.price !== null ? ` · Цена: ${formatRubles(item.price)}` : ''}
+                                  {item.barcode ? ` · Штрихкод: ${item.barcode}` : ''}
+                                </div>
+                                {item.nutrition && (
+                                  <div className="mt-0.5 truncate text-[10px] text-[#14533D]">
+                                    {item.nutrition}
+                                  </div>
                                 )}
-                              </div>
-                              <div className="mt-0.5 text-gray-500">
-                                {item.category} · Фасовка: {unit.packageDisplay}
-                                {item.price !== null ? ` · Цена: ${formatRubles(item.price)}` : ''}
                               </div>
                             </div>
                           );

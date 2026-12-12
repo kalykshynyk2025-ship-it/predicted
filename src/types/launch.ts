@@ -11,10 +11,22 @@ export type AnalogClassification = 'direct' | 'indirect' | 'trend';
 
 export type ExternalSourceType =
   | 'openfoodfacts'
+  | 'perekrestok'
   | 'json_feed'
   | 'csv_feed'
   | 'html_catalog'
   | 'search_api';
+
+export type ExternalSourceStatus =
+  | 'idle'
+  | 'available'
+  | 'connected'
+  | 'auth_error'
+  | 'connection_error'
+  | 'format_error'
+  | 'no_results'
+  | 'rate_limited'
+  | 'setup_required';
 
 export type LaunchDecisionCode =
   | 'РЕКОМЕНДУЕТСЯ ЗАПУСК'
@@ -72,14 +84,17 @@ export interface SkuRecord {
 
 export interface ExternalProductRecord {
   id: string;
+  barcode?: string;
   sourceId: string;
   sourceName: string;
   sourceType: ExternalSourceType;
   sourceUrl: string;
+  imageUrl?: string;
   name: string;
   brand: string;
   category: string;
   ingredients: string;
+  nutrition?: string;
   price: number | null;
   packageSize: number | null;
   packageUnit: MeasureUnit | null;
@@ -97,10 +112,13 @@ export interface ExternalSourceConfig {
   url: string;
   query: string;
   enabled: boolean;
-  status: 'idle' | 'connected' | 'error';
+  status: ExternalSourceStatus;
   statusMessage: string;
   lastUpdatedAt: string | null;
   recordsCount: number;
+  processedCount?: number;
+  errorCount?: number;
+  lastError?: string | null;
   records: ExternalProductRecord[];
 }
 
@@ -200,6 +218,7 @@ export interface ExternalSourceCheckLog {
   sourceName: string;
   url: string;
   status: 'ok' | 'error';
+  statusCode?: ExternalSourceStatus;
   message: string;
   foundCount: number;
 }

@@ -5,11 +5,13 @@ import type {
   ExpertAssessmentRecord,
   ExternalProductRecord,
   ExternalSourceConfig,
+  ExternalSourceStatus,
   RepositoryState,
   SaveMode,
   SavedAnalysisRecord,
   SkuRecord,
 } from '../types/launch';
+import { GOOGLE_CUSTOM_SEARCH_ENDPOINT } from './externalSources';
 
 export function createInitialRepositoryState(): RepositoryState {
   return {
@@ -27,8 +29,123 @@ const STORE_NAME = 'state_store';
 const STATE_KEY = 'repository_state_v2';
 const FALLBACK_LS_KEY = 'vkuslab_repository_fallback_v2';
 
+const VALID_EXT_STATUSES = new Set<ExternalSourceStatus>([
+  'idle',
+  'available',
+  'connected',
+  'auth_error',
+  'connection_error',
+  'format_error',
+  'no_results',
+  'rate_limited',
+  'setup_required',
+]);
+
+function normalizeExternalStatus(raw: unknown): ExternalSourceStatus {
+  if (typeof raw === 'string' && VALID_EXT_STATUSES.has(raw as ExternalSourceStatus)) {
+    return raw as ExternalSourceStatus;
+  }
+  if (raw === 'error') {
+    return 'connection_error';
+  }
+  return 'idle';
+}
+
+function externalRecordDedupeKey(r: ExternalProductRecord): string {
+  if (r.barcode && r.barcode.trim()) {
+    return `bc:${r.barcode.trim()}`;
+  }
+  const cleanName = r.name.trim().toLowerCase();
+  const cleanBrand = (r.brand || '').trim().toLowerCase();
+  const cleanUrl = (r.sourceUrl || '').trim().toLowerCase();
+  if (cleanUrl) {
+    return `url:${cleanUrl}|${cleanName}`;
+  }
+  return `nb:${cleanName}|${cleanBrand}`;
+}
+
+/**
+ * Non-destructive merge & deduplication for external product records.
+ * Keeps previously collected records and enriches existing entries with newer fields.
+ */
+export function mergeExternalRecords(
+  existing: ExternalProductRecord[],
+  incoming: ExternalProductRecord[]
+): ExternalProductRecord[] {
+  const map = new Map<string, ExternalProductRecord>();
+
+  for (const rec of existing || []) {
+    if (!rec || !rec.name?.trim()) continue;
+    map.set(externalRecordDedupeKey(rec), rec);
+  }
+
+  for (const rec of incoming || []) {
+    if (!rec || !rec.name?.trim()) continue;
+    const key = externalRecordDedupeKey(rec);
+    const prev = map.get(key);
+    if (!prev) {
+      map.set(key, rec);
+    } else {
+      map.set(key, {
+        ...prev,
+        ...rec,
+        barcode: rec.barcode || prev.barcode,
+        brand: rec.brand || prev.brand,
+        category: rec.category || prev.category,
+        ingredients: rec.ingredients || prev.ingredients,
+        nutrition: rec.nutrition || prev.nutrition,
+        imageUrl: rec.imageUrl || prev.imageUrl,
+        price: rec.price !== null ? rec.price : prev.price,
+        packageSize: rec.packageSize !== null ? rec.packageSize : prev.packageSize,
+        packageUnit: rec.packageUnit || prev.packageUnit,
+        stores: rec.stores || prev.stores,
+        rating: rec.rating !== null ? rec.rating : prev.rating,
+        nutritionGrade: rec.nutritionGrade || prev.nutritionGrade,
+      });
+    }
+  }
+
+  return Array.from(map.values());
+}
+
+function sanitizeExternalSource(raw: ExternalSourceConfig): ExternalSourceConfig {
+  let type = raw.type;
+  let url = (raw.url || '').trim();
+  const status = normalizeExternalStatus(raw.status);
+  let statusMessage = raw.statusMessage || '';
+
+  // Fix legacy/misconfigured search_api endpoints (e.g. https://www.yandex.ru/) to official Google Custom Search API
+  if (type === 'search_api' && url !== GOOGLE_CUSTOM_SEARCH_ENDPOINT) {
+    url = GOOGLE_CUSTOM_SEARCH_ENDPOINT;
+    if (statusMessage.toLowerCase().includes('yandex') || statusMessage.toLowerCase().includes('json')) {
+      statusMessage =
+        'Адрес поиска обновлён на официальный Google Custom Search API (googleapis.com/customsearch/v1). Проверьте соединение.';
+    }
+  }
+
+  // Delegate Perekrestok URLs to dedicated perekrestok adapter
+  if (type === 'html_catalog' && url.toLowerCase().includes('perekrestok.ru')) {
+    type = 'perekrestok';
+  }
+
+  const records = Array.isArray(raw.records) ? raw.records : [];
+
+  return {
+    ...raw,
+    type,
+    url,
+    status,
+    statusMessage,
+    recordsCount: raw.recordsCount ?? records.length,
+    processedCount: raw.processedCount ?? records.length,
+    errorCount: raw.errorCount ?? 0,
+    lastError: raw.lastError ?? null,
+    records,
+  };
+}
+
 function sanitizeLoadedState(raw: Partial<RepositoryState>): RepositoryState {
-  // Audit rule: remove legacy builtin demo data (builtin-v1), preserve all real user uploads,
+  // Remove legacy builtin demo data (builtin-v1), preserve all real user uploads,
   // external connections, and real saved analyses/expert assessments.
   const rawVersions = Array.isArray(raw.versions) ? raw.versions : [];
   const realVersions = rawVersions
@@ -50,11 +167,15 @@ function sanitizeLoadedState(raw: Partial<RepositoryState>): RepositoryState {
     ? (raw.activeVersionId as string)
     : realVersions[0]?.id || '';
 
+  const externalSources = Array.isArray(raw.externalSources)
+    ? raw.externalSources.map(sanitizeExternalSource)
+    : [];
+
   return {
     activeVersionId: validActiveId,
     versions: realVersions,
     comparisonDataset: raw.comparisonDataset || null,
-    externalSources: Array.isArray(raw.externalSources) ? raw.externalSources : [],
+    externalSources,
     savedAnalyses: Array.isArray(raw.savedAnalyses) ? raw.savedAnalyses : [],
   };
 }
@@ -144,7 +265,7 @@ export function getAllExternalRecords(state: RepositoryState): ExternalProductRe
   for (const src of state.externalSources) {
     if (!src.enabled) continue;
     for (const r of src.records || []) {
-      const key = `${src.id}|${r.name.toLowerCase()}|${r.sourceUrl}`;
+      const key = `${src.id}|${externalRecordDedupeKey(r)}`;
       if (seen.has(key)) continue;
       seen.add(key);
       all.push(r);
@@ -306,12 +427,49 @@ export function upsertExternalSourceInRepository(
   prevState: RepositoryState,
   source: ExternalSourceConfig
 ): RepositoryState {
-  const exists = prevState.externalSources.some((s) => s.id === source.id);
+  const sanitized = sanitizeExternalSource(source);
+  const exists = prevState.externalSources.some((s) => s.id === sanitized.id);
   return {
     ...prevState,
     externalSources: exists
-      ? prevState.externalSources.map((s) => (s.id === source.id ? source : s))
-      : [source, ...prevState.externalSources],
+      ? prevState.externalSources.map((s) => (s.id === sanitized.id ? sanitized : s))
+      : [sanitized, ...prevState.externalSources],
+  };
+}
+
+export function mergeFindingsIntoExternalSources(
+  prevState: RepositoryState,
+  liveResults: ExternalProductRecord[]
+): RepositoryState {
+  if (!liveResults || liveResults.length === 0) return prevState;
+
+  const bySource = new Map<string, ExternalProductRecord[]>();
+  for (const r of liveResults) {
+    if (!r.sourceId) continue;
+    const list = bySource.get(r.sourceId) || [];
+    list.push(r);
+    bySource.set(r.sourceId, list);
+  }
+
+  if (bySource.size === 0) return prevState;
+
+  const nowIso = new Date().toISOString();
+  return {
+    ...prevState,
+    externalSources: prevState.externalSources.map((src) => {
+      const additions = bySource.get(src.id);
+      if (!additions || additions.length === 0) return src;
+      const mergedRecords = mergeExternalRecords(src.records || [], additions);
+      return {
+        ...src,
+        status: 'connected',
+        lastUpdatedAt: nowIso,
+        recordsCount: mergedRecords.length,
+        processedCount: (src.processedCount ?? 0) + additions.length,
+        lastError: null,
+        records: mergedRecords,
+      };
+    }),
   };
 }
 
