@@ -546,6 +546,135 @@ function decodeBase64ToUint8Array(base64: string): Uint8Array {
   return bytes;
 }
 
+async function fetchGoogleSheetDirectCors(
+  info: { id: string; gid: string; cleanUrl: string },
+  displayName?: string
+): Promise<ParsedWorkbookEntry> {
+  const accessDeniedMsg =
+    'Нет доступа к Google Таблице: таблица закрыта. Предоставьте доступ по ссылке («Все, у кого есть ссылка — Читатель») или настройте авторизацию Google.';
+
+  const xlsxUrl = `https://docs.google.com/spreadsheets/d/${info.id}/export?format=xlsx`;
+  let lastHttpStatus = 0;
+
+  try {
+    const xlsxRes = await fetch(xlsxUrl, { method: 'GET', redirect: 'follow' });
+    lastHttpStatus = xlsxRes.status;
+
+    if (
+      xlsxRes.status === 401 ||
+      xlsxRes.status === 403 ||
+      (xlsxRes.url && xlsxRes.url.includes('accounts.google.com'))
+    ) {
+      throw new Error(accessDeniedMsg);
+    }
+    if (xlsxRes.status === 404) {
+      throw new Error('Google Таблица не найдена (HTTP 404). Проверьте корректность ссылки.');
+    }
+
+    const buf = new Uint8Array(await xlsxRes.arrayBuffer());
+    const isZip = buf.length > 4 && buf[0] === 0x50 && buf[1] === 0x4b;
+
+    if (xlsxRes.ok && isZip) {
+      const workbook = XLSX.read(buf, { type: 'array', cellDates: true });
+      const sheets = buildParsedSheets(workbook);
+      if (sheets.length === 0) {
+        throw new Error('В выбранной Google Таблице нет листов с заполненными строками.');
+      }
+      return {
+        id: `gsheet-${info.id}-${Date.now()}`,
+        fileName: displayName?.trim() || `Google Таблица (${info.id.slice(0, 8)}…)`,
+        fileSize: buf.byteLength,
+        sourceType: 'gsheet',
+        sheets,
+        selectedSheetName: sheets[0].sheetName,
+      };
+    }
+
+    const ct = (xlsxRes.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('text/html')) {
+      const textHead = new TextDecoder('utf-8').decode(buf.slice(0, 1024)).toLowerCase();
+      if (
+        textHead.includes('servicelogin') ||
+        textHead.includes('accounts.google.com') ||
+        textHead.includes('request access') ||
+        textHead.includes('запросить доступ')
+      ) {
+        throw new Error(accessDeniedMsg);
+      }
+    }
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      (err.message.includes('Нет доступа') ||
+        err.message.includes('не найдена') ||
+        err.message.includes('нет листов'))
+    ) {
+      throw err;
+    }
+  }
+
+  const csvUrls = [
+    `https://docs.google.com/spreadsheets/d/${info.id}/gviz/tq?tqx=out:csv&gid=${info.gid}`,
+    `https://docs.google.com/spreadsheets/d/${info.id}/export?format=csv&gid=${info.gid}`,
+  ];
+
+  for (const csvUrl of csvUrls) {
+    try {
+      const csvRes = await fetch(csvUrl, { method: 'GET', redirect: 'follow' });
+      lastHttpStatus = csvRes.status;
+      if (
+        csvRes.status === 401 ||
+        csvRes.status === 403 ||
+        (csvRes.url && csvRes.url.includes('accounts.google.com'))
+      ) {
+        throw new Error(accessDeniedMsg);
+      }
+      if (csvRes.ok) {
+        const text = await csvRes.text();
+        const trimmed = text.trim();
+        const lower = trimmed.toLowerCase();
+        if (
+          trimmed &&
+          !lower.startsWith('<!doctype') &&
+          !lower.startsWith('<html') &&
+          !lower.includes('servicelogin')
+        ) {
+          const workbook = XLSX.read(text, { type: 'string', cellDates: true });
+          const sheets = buildParsedSheets(workbook);
+          if (sheets.length === 0) {
+            throw new Error('В выбранной Google Таблице нет заполненных строк.');
+          }
+          return {
+            id: `gsheet-${info.id}-${Date.now()}`,
+            fileName: displayName?.trim() || `Google Таблица (${info.id.slice(0, 8)}…)`,
+            fileSize: text.length,
+            sourceType: 'gsheet',
+            sheets,
+            selectedSheetName: sheets[0].sheetName,
+          };
+        }
+        if (lower.includes('servicelogin') || lower.includes('accounts.google.com')) {
+          throw new Error(accessDeniedMsg);
+        }
+      }
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        (err.message.includes('Нет доступа') || err.message.includes('нет заполненных'))
+      ) {
+        throw err;
+      }
+    }
+  }
+
+  if (lastHttpStatus === 401 || lastHttpStatus === 403 || lastHttpStatus === 0) {
+    throw new Error(accessDeniedMsg);
+  }
+  throw new Error(
+    `Не удалось загрузить Google Таблицу (HTTP ${lastHttpStatus}). Проверьте доступ по ссылке («Все, у кого есть ссылка — Читатель») или настройте авторизацию Google.`
+  );
+}
+
 export async function fetchGoogleSheetEntry(
   rawUrl: string,
   displayName?: string
@@ -555,28 +684,44 @@ export async function fetchGoogleSheetEntry(
     throw new Error('Некорректная ссылка. Нужна ссылка вида https://docs.google.com/spreadsheets/d/...');
   }
 
-  let res: Response;
+  let res: Response | null = null;
+  let shouldFallbackToDirectCors = false;
+  let rawText = '';
+
   try {
     res = await fetch('/api/google-sheets/fetch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url: info.cleanUrl }),
     });
-  } catch (err) {
-    throw new Error(
-      err instanceof Error
-        ? `Сетевая ошибка при обращении к серверу Google Таблиц: ${err.message}`
-        : 'Сетевая ошибка при загрузке Google Таблицы.'
-    );
+
+    rawText = await res.text();
+    const trimmed = rawText.trim();
+    const isHtml =
+      trimmed.startsWith('<!DOCTYPE') ||
+      trimmed.startsWith('<!doctype') ||
+      trimmed.startsWith('<html');
+
+    if (
+      res.status === 404 ||
+      res.status === 405 ||
+      res.status === 501 ||
+      (!trimmed && res.status >= 400) ||
+      isHtml
+    ) {
+      shouldFallbackToDirectCors = true;
+    }
+  } catch {
+    shouldFallbackToDirectCors = true;
   }
 
-  const rawText = await res.text();
+  if (shouldFallbackToDirectCors || !res) {
+    return fetchGoogleSheetDirectCors(info, displayName);
+  }
+
   const trimmed = rawText.trim();
   if (!trimmed) {
-    throw new Error(`Сервер вернул пустой ответ (HTTP ${res.status}) при чтении Google Таблицы.`);
-  }
-  if (trimmed.startsWith('<!DOCTYPE') || trimmed.startsWith('<!doctype') || trimmed.startsWith('<html')) {
-    throw new Error(`Сервер вернул HTML-страницу вместо данных таблицы (HTTP ${res.status}).`);
+    return fetchGoogleSheetDirectCors(info, displayName);
   }
 
   let payload: {
@@ -591,7 +736,7 @@ export async function fetchGoogleSheetEntry(
   try {
     payload = JSON.parse(trimmed) as typeof payload;
   } catch {
-    throw new Error(`Некорректный JSON-ответ от сервера (HTTP ${res.status}).`);
+    return fetchGoogleSheetDirectCors(info, displayName);
   }
 
   if (!payload.ok) {
