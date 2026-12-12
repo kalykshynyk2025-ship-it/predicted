@@ -1,4 +1,5 @@
 import * as XLSX from 'xlsx';
+import { normalizeMeasureUnit, parseQuantityAndUnit } from './units';
 import type {
   AbcTier,
   ColumnSchemaInfo,
@@ -33,6 +34,9 @@ export type CanonicalColumnKey =
   | 'window90Closed'
   | 'abc'
   | 'target'
+  | 'packageSize'
+  | 'packageUnit'
+  | 'ingredients'
   | 'description';
 
 export type ColumnMapping = Partial<Record<CanonicalColumnKey, string>>;
@@ -100,6 +104,9 @@ export const SCHEMA_FIELD_META: Array<{
   { key: 'window90Closed', label: 'Окно 90 дн. закрыто', expectedType: 'boolean' },
   { key: 'abc', label: 'Класс ABC', expectedType: 'text' },
   { key: 'target', label: 'Успех / прирост 61–90 (0/1)', expectedType: 'boolean' },
+  { key: 'packageSize', label: 'Вес / объём упаковки', expectedType: 'number' },
+  { key: 'packageUnit', label: 'Единица измерения (г/мл/шт/кг/л)', expectedType: 'text' },
+  { key: 'ingredients', label: 'Состав / ингредиенты', expectedType: 'text' },
   { key: 'description', label: 'Описание / концепция', expectedType: 'text' },
 ];
 
@@ -182,6 +189,9 @@ const COLUMN_SYNONYMS: Record<CanonicalColumnKey, string[]> = {
   window90Closed: ['window_90_closed', 'closed_90', 'окно 90', 'окно 90 закрыто'],
   abc: ['abc', 'abc_tier', 'abc_class', 'класс abc'],
   target: ['target', 'success', 'прирост', 'прирост 61-90', 'успешный запуск', 'статус'],
+  packageSize: ['weight', 'volume', 'net_weight', 'pack_size', 'package_size', 'вес', 'масса', 'объем', 'объём', 'фасовка', 'граммовка'],
+  packageUnit: ['unit', 'measure_unit', 'uom', 'единица', 'единица измерения', 'ед изм', 'ед'],
+  ingredients: ['ingredients', 'composition', 'состав', 'ингредиенты'],
   description: ['description', 'concept', 'notes', 'описание', 'уникальность', 'комментарий'],
 };
 
@@ -619,10 +629,12 @@ function normalizeSeason(val: unknown): Season {
 
 export function normalizeSheetToRecords(
   rawRows: Array<Record<string, unknown>>,
-  mapping: ColumnMapping
+  mapping: ColumnMapping,
+  sourceLabel = 'Загруженная таблица'
 ): { records: SkuRecord[]; funnel: DatasetFunnelStats } {
   let startedSales = 0;
   const records: SkuRecord[] = [];
+  const seenKeys = new Set<string>();
 
   rawRows.forEach((row, idx) => {
     const rawName = mapping.name ? row[mapping.name] : Object.values(row)[0];
@@ -636,7 +648,7 @@ export function normalizeSheetToRecords(
     const price = Math.max(0, mapping.price ? toNumber(row[mapping.price]) : 0);
     const costRaw = mapping.costPrice ? toNumber(row[mapping.costPrice]) : 0;
 
-    let revenue = mapping.revenue ? toNumber(row[mapping.revenue]) : 0;
+    let revenue = Math.max(0, mapping.revenue ? toNumber(row[mapping.revenue]) : 0);
     let quantity = mapping.quantity ? Math.max(0, Math.round(toNumber(row[mapping.quantity]))) : 0;
 
     if (revenue === 0 && quantity > 0 && price > 0) {
@@ -646,8 +658,8 @@ export function normalizeSheetToRecords(
       quantity = Math.round(revenue / price);
     }
 
-    const r30 = mapping.r30 ? toNumber(row[mapping.r30]) : revenue > 0 ? revenue * 0.34 : 0;
-    const r60 = mapping.r60 ? toNumber(row[mapping.r60]) : revenue > 0 ? revenue * 0.68 : 0;
+    const r30 = Math.max(0, mapping.r30 ? toNumber(row[mapping.r30]) : revenue > 0 ? revenue * 0.34 : 0);
+    const r60 = Math.max(0, mapping.r60 ? toNumber(row[mapping.r60]) : revenue > 0 ? revenue * 0.68 : 0);
     const q30 = mapping.q30 ? Math.max(0, Math.round(toNumber(row[mapping.q30]))) : Math.round(quantity * 0.34);
     const q60 = mapping.q60 ? Math.max(0, Math.round(toNumber(row[mapping.q60]))) : Math.round(quantity * 0.68);
 
@@ -657,7 +669,6 @@ export function normalizeSheetToRecords(
     if (hasFirstSale) startedSales += 1;
 
     const window90Closed = mapping.window90Closed ? toBooleanFlag(row[mapping.window90Closed]) : true;
-    // Skip only rows explicitly marked as unclosed 90d window in full novelty_launch dumps
     if (mapping.window90Closed && !window90Closed) return;
 
     let margin = mapping.marginAmt ? toNumber(row[mapping.marginAmt]) : 0;
@@ -699,10 +710,27 @@ export function normalizeSheetToRecords(
     const parsedDate =
       toDateString(mapping.firstSaleDate ? row[mapping.firstSaleDate] : '') ||
       toDateString(mapping.date ? row[mapping.date] : '') ||
-      '2026-06-01';
+      new Date().toISOString().slice(0, 10);
+
+    const parsedId = Math.round(mapping.id ? toNumber(row[mapping.id]) : 900000 + idx) || 900000 + idx;
+    const dedupKey = mapping.id ? `id:${parsedId}` : `nd:${name.toLowerCase()}|${parsedDate}`;
+    if (seenKeys.has(dedupKey)) return;
+    seenKeys.add(dedupKey);
+
+    const explicitUnit = mapping.packageUnit ? normalizeMeasureUnit(row[mapping.packageUnit]) : null;
+    const explicitSize = mapping.packageSize
+      ? parseQuantityAndUnit(row[mapping.packageSize], explicitUnit)
+      : { size: null, unit: explicitUnit };
+    const fromName =
+      explicitSize.size === null || !explicitSize.unit
+        ? parseQuantityAndUnit(name, explicitSize.unit)
+        : explicitSize;
+
+    const packageSize = explicitSize.size ?? fromName.size;
+    const packageUnit = explicitSize.unit ?? fromName.unit;
 
     records.push({
-      id: Math.round(mapping.id ? toNumber(row[mapping.id]) : 900000 + idx) || 900000 + idx,
+      id: parsedId,
       name,
       category,
       group,
@@ -723,12 +751,17 @@ export function normalizeSheetToRecords(
       costPrice,
       stores,
       price,
-      rating: ratingVal > 0 ? ratingVal : null,
+      packageSize,
+      packageUnit,
+      ingredients: mapping.ingredients ? String(row[mapping.ingredients] ?? '').trim() : undefined,
+      rating: ratingVal > 0 && ratingVal <= 5 ? ratingVal : null,
       ratings: reviews * 8,
       reviews,
       target,
       abc,
       description: mapping.description ? String(row[mapping.description] ?? '').trim() : undefined,
+      dataOrigin: 'internal',
+      sourceName: sourceLabel,
     });
   });
 
@@ -788,56 +821,43 @@ export function downloadSampleTemplate(type: 'historical' | 'new_products') {
   if (type === 'historical') {
     const sample = [
       {
-        sku_id: 1001,
-        product_name: 'Кефир фермерский 3,2%, 500 г',
-        category: 'Молочная Продукция',
-        group: 'Кисломолочные напитки',
-        price: 89,
-        cost_price: 46,
-        revenue_30: 420000,
-        revenue_60: 890000,
-        revenue_90: 1420000,
-        quantity_90: 15955,
-        margin_amt_90: 686000,
-        margin_rate_90: 48.3,
-        store_cnt_90: 320,
-        rating_avg_90: 4.9,
-        review_cnt_90: 84,
-        season: 'зима',
-        first_sale_dt: '2026-02-10',
-      },
-      {
-        sku_id: 1002,
-        product_name: 'Творог зернёный со сливками, 180 г',
-        category: 'Молочная Продукция',
-        group: 'Творог мягкий',
-        price: 112,
-        cost_price: 61,
-        revenue_30: 310000,
-        revenue_60: 615000,
-        revenue_90: 940000,
-        quantity_90: 8393,
-        margin_amt_90: 428000,
-        margin_rate_90: 45.5,
-        store_cnt_90: 260,
-        rating_avg_90: 4.8,
-        review_cnt_90: 52,
-        season: 'весна',
-        first_sale_dt: '2026-04-04',
+        sku_id: '',
+        product_name: '',
+        category: '',
+        group: '',
+        weight: '',
+        unit: 'г',
+        ingredients: '',
+        price: '',
+        cost_price: '',
+        revenue_30: '',
+        revenue_60: '',
+        revenue_90: '',
+        quantity_90: '',
+        margin_amt_90: '',
+        margin_rate_90: '',
+        store_cnt_90: '',
+        rating_avg_90: '',
+        review_cnt_90: '',
+        season: 'лето',
+        first_sale_dt: '2026-06-01',
       },
     ];
     exportRowsToXlsx('vkuslab_shablon_baza.xlsx', sample, 'История_SKU');
   } else {
     const sample = [
       {
-        product_name: 'Комбуча облепиха-имбирь без сахара, 330 мл',
-        category: 'Напитки',
-        group: 'Лимонады в стекле, пэт',
-        price: 165,
-        cost_price: 82,
-        stores: 240,
+        product_name: '',
+        category: '',
+        group: '',
+        weight: '',
+        unit: 'г',
+        ingredients: '',
+        price: '',
+        cost_price: '',
+        stores: '',
         season: 'лето',
-        description: 'Ферментированный напиток с пробиотиками на натуральном соке',
+        description: '',
       },
     ];
     exportRowsToXlsx('vkuslab_shablon_novinki.xlsx', sample, 'Новинки');

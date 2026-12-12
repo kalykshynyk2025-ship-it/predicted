@@ -1,9 +1,19 @@
+import {
+  areUnitDimensionsCompatible,
+  computeUnitPrices,
+} from './units';
 import type {
+  AnalogClassification,
   AnalogSku,
   CategoryAnalysis,
   ComparisonMetricRow,
   DataSufficiencyStatus,
   DictionaryField,
+  ExpertAssessmentRecord,
+  ExplainabilityReport,
+  ExternalAnalogResult,
+  ExternalProductRecord,
+  ExternalSourceCheckLog,
   LaunchAnalysisResult,
   LaunchDecisionCode,
   LaunchForecast,
@@ -12,6 +22,7 @@ import type {
   RangeEstimate,
   RiskItem,
   SkuRecord,
+  StructuredConclusion,
   ValidationMetric,
   ValidationSummary,
 } from '../types/launch';
@@ -124,6 +135,7 @@ export function filterRows(rows: SkuRecord[], filters: Partial<AnalyticsFilterSt
         r.name.toLowerCase().includes(q) ||
         r.category.toLowerCase().includes(q) ||
         r.group.toLowerCase().includes(q) ||
+        (r.ingredients || '').toLowerCase().includes(q) ||
         String(r.id).includes(q);
       if (!hit) return false;
     }
@@ -288,7 +300,7 @@ export function computeChronologicalValidation(rows: SkuRecord[], isBuiltin: boo
     const emptyMetric = computeBinaryMetrics([], []);
     return {
       sufficientForTesting: false,
-      insufficientReason: `В активной базе всего ${rows.length} SKU (требуется минимум 20 записей для честного хронологического разделения train/test).`,
+      insufficientReason: `В активной базе ${rows.length} SKU (для честного хронологического разделения train/test требуется минимум 20 записей).`,
       trainCount: rows.length,
       testCount: 0,
       testPos: 0,
@@ -314,7 +326,7 @@ export function computeChronologicalValidation(rows: SkuRecord[], isBuiltin: boo
     return {
       sufficientForTesting: false,
       insufficientReason:
-        'В отложенной тестовой выборке представлен только один класс (либо все успешные, либо все слабые) — метрики ROC-AUC не могут быть рассчитаны.',
+        'В отложенной тестовой выборке представлен только один класс (все успешные или все слабые) — метрики ROC-AUC не могут быть рассчитаны.',
       trainCount: trainRows.length,
       testCount: testRows.length,
       testPos,
@@ -367,19 +379,49 @@ export function computeChronologicalValidation(rows: SkuRecord[], isBuiltin: boo
   };
 }
 
+const STOP_WORDS = new Set([
+  'без',
+  'для',
+  'или',
+  'при',
+  'под',
+  'над',
+  'новый',
+  'новая',
+  'новое',
+  'продукт',
+  'товар',
+  'вкус',
+  'вкусом',
+  'натуральный',
+  'натуральная',
+  'состав',
+]);
+
+function stemToken(word: string): string {
+  const w = word.toLowerCase().replace(/ё/g, 'е');
+  if (w.length <= 4) return w;
+  return w.slice(0, Math.min(w.length, 6));
+}
+
 function tokenize(text: string): Set<string> {
   const matches = text.toLowerCase().replace(/ё/g, 'е').match(/[а-яa-z0-9]+/g) || [];
-  return new Set(matches.filter((w) => w.length > 2));
+  return new Set(matches.filter((w) => w.length > 2 && !STOP_WORDS.has(w)).map(stemToken));
+}
+
+function tokenOverlapCount(a: Set<string>, b: Set<string>): number {
+  let hits = 0;
+  for (const t of a) {
+    if (b.has(t)) hits += 1;
+  }
+  return hits;
 }
 
 function jaccardSimilarity(a: string, b: string): number {
   const setA = tokenize(a);
   const setB = tokenize(b);
   if (setA.size === 0 && setB.size === 0) return 0;
-  let intersection = 0;
-  for (const token of setA) {
-    if (setB.has(token)) intersection += 1;
-  }
+  const intersection = tokenOverlapCount(setA, setB);
   return intersection / Math.max(1, new Set([...setA, ...setB]).size);
 }
 
@@ -394,17 +436,102 @@ function computeRange(values: Array<number | null | undefined>, scaleFactor = 1)
   };
 }
 
+function classifyCandidateAnalog(params: {
+  inputCategory: string;
+  inputNameTokens: Set<string>;
+  inputIngredientTokens: Set<string>;
+  candidateCategory: string;
+  candidateNameAndDesc: string;
+  candidateIngredients: string;
+  unitCompatible: boolean;
+}): { classification: AnalogClassification; reasons: string[]; score: number } {
+  const {
+    inputCategory,
+    inputNameTokens,
+    inputIngredientTokens,
+    candidateCategory,
+    candidateNameAndDesc,
+    candidateIngredients,
+    unitCompatible,
+  } = params;
+
+  const reasons: string[] = [];
+  let score = 0;
+
+  const candCatLower = candidateCategory.toLowerCase();
+  const inCatLower = inputCategory.toLowerCase();
+  const sameCategory = Boolean(
+    inCatLower &&
+      candCatLower &&
+      (candCatLower === inCatLower ||
+        candCatLower.includes(inCatLower) ||
+        inCatLower.includes(candCatLower))
+  );
+
+  const candNameTokens = tokenize(candidateNameAndDesc);
+  const candIngTokens = tokenize(`${candidateNameAndDesc} ${candidateIngredients}`);
+  const nameOverlap = tokenOverlapCount(inputNameTokens, candNameTokens);
+  const ingOverlap = tokenOverlapCount(inputIngredientTokens, candIngTokens);
+
+  // Check if primary noun / first key product word from input name appears in candidate
+  const firstInputNoun = Array.from(inputNameTokens)[0];
+  const coreTypeMatch = Boolean(firstInputNoun && candNameTokens.has(firstInputNoun));
+
+  if (sameCategory) {
+    score += 3.0;
+    reasons.push('совпадение категории');
+  }
+  if (coreTypeMatch) {
+    score += 2.6;
+    reasons.push('основной тип продукта');
+  }
+  if (nameOverlap > 0) {
+    score += Math.min(2.4, nameOverlap * 1.1);
+    reasons.push('сходное название/концепция');
+  }
+  if (ingOverlap > 0) {
+    score += Math.min(2.2, ingOverlap * 0.9);
+    reasons.push('похожий состав/ингредиенты');
+  }
+  if (unitCompatible) {
+    score += 0.6;
+    reasons.push('сопоставимая единица измерения');
+  }
+
+  let classification: AnalogClassification = 'trend';
+  if ((sameCategory || coreTypeMatch) && (unitCompatible || score >= 3.2)) {
+    classification = 'direct';
+  } else if (sameCategory || coreTypeMatch || (ingOverlap >= 2 && score >= 2.0)) {
+    classification = 'indirect';
+  } else {
+    classification = 'trend';
+  }
+
+  return { classification, reasons, score };
+}
+
 export function analyzeNewProduct(
   input: LaunchInput,
   activeRows: SkuRecord[],
   sourceLabel: string,
-  validation: ValidationSummary
+  validation: ValidationSummary,
+  externalContext?: {
+    syncedRecords?: ExternalProductRecord[];
+    liveSearchResults?: ExternalProductRecord[];
+    sourceLogs?: ExternalSourceCheckLog[];
+    pastExpertAssessments?: ExpertAssessmentRecord[];
+  }
 ): LaunchAnalysisResult {
   const effectiveCategory = input.useCustomCategory ? input.customCategory.trim() : input.category;
   const effectiveGroup = input.useCustomCategory ? input.customGroup.trim() : input.group;
+  const inputUnitBreakdown = computeUnitPrices(input.price, input.packageSize, input.packageUnit);
 
   const categoryRows = effectiveCategory
-    ? activeRows.filter((r) => r.category.toLowerCase() === effectiveCategory.toLowerCase())
+    ? activeRows.filter(
+        (r) =>
+          r.category.toLowerCase() === effectiveCategory.toLowerCase() ||
+          r.category.toLowerCase().includes(effectiveCategory.toLowerCase())
+      )
     : [];
 
   const groupRows = effectiveGroup
@@ -413,7 +540,7 @@ export function analyzeNewProduct(
 
   const existsInDb = categoryRows.length > 0;
 
-  // 7.1 Category analysis
+  // 7.1 Category Analysis strictly from internal uploaded database
   const successCount = categoryRows.filter((r) => r.target === 1).length;
   const uniqueGroupsInCat = new Set(categoryRows.map((r) => r.group).filter(Boolean)).size;
   const competitionLevel: CategoryAnalysis['competitionLevel'] = !existsInDb
@@ -426,7 +553,7 @@ export function analyzeNewProduct(
 
   const categoryAnalysis: CategoryAnalysis = {
     existsInDb,
-    categoryName: effectiveCategory || 'Новая категория',
+    categoryName: effectiveCategory || 'Не указана',
     historicalCount: categoryRows.length,
     groupCount: uniqueGroupsInCat,
     successfulCount: successCount,
@@ -438,105 +565,170 @@ export function analyzeNewProduct(
     competitionLevel,
   };
 
-  // 7.2 Find up to 10 closest real analogs from active database
-  const queryText = `${input.name} ${input.description} ${input.competitiveAdvantages}`.trim();
-  const candidateRows = existsInDb ? categoryRows : activeRows;
+  // Tokenize input for Stage 1 & Stage 2 analog matching
+  const inputNameTokens = tokenize(input.name);
+  const inputIngredientTokens = tokenize(
+    `${input.ingredients} ${input.description} ${input.competitiveAdvantages}`
+  );
+  const queryText = `${input.name} ${input.ingredients} ${input.description} ${input.competitiveAdvantages}`.trim();
 
-  const scoredAnalogs: AnalogSku[] = candidateRows
+  // Stage 1: Internal DB Analogs (direct, indirect, trend)
+  const scoredInternal: AnalogSku[] = activeRows
     .map((r) => {
-      let score = 0;
-      const reasons: string[] = [];
+      const unitCompatible = areUnitDimensionsCompatible(input.packageUnit, r.packageUnit);
+      const unitBreakdown = computeUnitPrices(r.price, r.packageSize, r.packageUnit);
+      const base = classifyCandidateAnalog({
+        inputCategory: effectiveCategory,
+        inputNameTokens,
+        inputIngredientTokens,
+        candidateCategory: r.category,
+        candidateNameAndDesc: `${r.name} ${r.group} ${r.description || ''}`,
+        candidateIngredients: r.ingredients || '',
+        unitCompatible,
+      });
 
-      if (effectiveCategory && r.category.toLowerCase() === effectiveCategory.toLowerCase()) {
-        score += 3.0;
-        reasons.push('категория');
-      }
+      let score = base.score;
+      const reasons = [...base.reasons];
+
       if (effectiveGroup && r.group.toLowerCase() === effectiveGroup.toLowerCase()) {
-        score += 2.5;
+        score += 2.2;
         reasons.push('товарная группа');
       }
       if (input.season && r.season === input.season) {
-        score += 0.8;
+        score += 0.6;
         reasons.push('сезон');
       }
-      if (input.price > 0 && r.price > 0) {
+
+      // Compare standard unit price when both units are compatible, else package price only if unit compatible
+      if (
+        unitCompatible &&
+        inputUnitBreakdown.perBasePrice !== null &&
+        unitBreakdown.perBasePrice !== null
+      ) {
+        const ratio =
+          Math.abs(inputUnitBreakdown.perBasePrice - unitBreakdown.perBasePrice) /
+          Math.max(inputUnitBreakdown.perBasePrice, unitBreakdown.perBasePrice);
+        if (ratio <= 0.3) {
+          score += 1.4 * (1 - ratio);
+          reasons.push(`близкая цена ${unitBreakdown.perBaseLabel || ''}`.trim());
+        }
+      } else if (input.price > 0 && r.price > 0 && (!r.packageUnit || unitCompatible)) {
         const diffRatio = Math.abs(input.price - r.price) / Math.max(input.price, r.price);
         if (diffRatio <= 0.25) {
-          score += 1.4 * (1 - diffRatio);
-          reasons.push('близкая цена');
+          score += 1.0 * (1 - diffRatio);
+          reasons.push('близкая цена упаковки');
         }
       }
-      if (input.stores > 0 && r.stores > 0) {
-        const storeRatio = Math.abs(input.stores - r.stores) / Math.max(input.stores, r.stores);
-        if (storeRatio <= 0.4) {
-          score += 0.9 * (1 - storeRatio);
-          reasons.push('похожий охват ТТ');
-        }
-      }
-      if (input.costPrice > 0 && r.costPrice !== null && r.costPrice > 0) {
-        const costRatio = Math.abs(input.costPrice - r.costPrice) / Math.max(input.costPrice, r.costPrice);
-        if (costRatio <= 0.3) {
-          score += 0.7 * (1 - costRatio);
-          reasons.push('близкая себестоимость');
-        }
-      }
-      const textSim = jaccardSimilarity(queryText, `${r.name} ${r.description || ''}`);
-      if (textSim > 0) {
-        score += textSim * 3.0;
-        reasons.push('совпадение названия/описания');
+
+      const jacc = jaccardSimilarity(
+        queryText,
+        `${r.name} ${r.ingredients || ''} ${r.description || ''}`
+      );
+      if (jacc > 0) {
+        score += jacc * 2.5;
       }
 
       return {
         ...r,
         similarityScore: score,
-        matchReasons: reasons,
+        matchReasons: uniqueSorted(reasons),
+        classification: base.classification,
+        unitCompatible,
+        unitBreakdown,
       };
     })
-    .filter((r) => (existsInDb ? r.similarityScore > 0 : r.similarityScore >= 1.2))
-    .sort((a, b) => b.similarityScore - a.similarityScore || b.revenue - a.revenue)
+    .filter((r) => r.similarityScore >= 1.2)
+    .sort((a, b) => {
+      const rank = { direct: 0, indirect: 1, trend: 2 };
+      return rank[a.classification] - rank[b.classification] || b.similarityScore - a.similarityScore;
+    })
     .slice(0, 10);
 
-  // Pool used for statistical ranges: prefer groupRows if >= 5, else categoryRows, else scoredAnalogs if >= 3
+  // Stage 2: External Sources Analogs (deduplicated synced + live fetched records)
+  const rawExternalPool: ExternalProductRecord[] = [];
+  const extSeen = new Set<string>();
+  for (const item of [
+    ...(externalContext?.liveSearchResults || []),
+    ...(externalContext?.syncedRecords || []),
+  ]) {
+    const k = `${item.name.toLowerCase()}|${item.sourceUrl}`;
+    if (extSeen.has(k)) continue;
+    extSeen.add(k);
+    rawExternalPool.push(item);
+  }
+
+  const scoredExternal: ExternalAnalogResult[] = rawExternalPool
+    .map((ext) => {
+      const unitCompatible = areUnitDimensionsCompatible(input.packageUnit, ext.packageUnit);
+      const unitBreakdown = computeUnitPrices(ext.price, ext.packageSize, ext.packageUnit);
+      const base = classifyCandidateAnalog({
+        inputCategory: effectiveCategory,
+        inputNameTokens,
+        inputIngredientTokens,
+        candidateCategory: ext.category,
+        candidateNameAndDesc: `${ext.name} ${ext.brand}`,
+        candidateIngredients: ext.ingredients,
+        unitCompatible,
+      });
+
+      return {
+        ...ext,
+        similarityScore: base.score,
+        matchReasons: uniqueSorted(base.reasons),
+        classification: base.classification,
+        unitCompatible,
+        unitBreakdown,
+      };
+    })
+    .filter((ext) => ext.similarityScore >= 0.8)
+    .sort((a, b) => {
+      const rank = { direct: 0, indirect: 1, trend: 2 };
+      return rank[a.classification] - rank[b.classification] || b.similarityScore - a.similarityScore;
+    })
+    .slice(0, 15);
+
+  // Direct & indirect internal analogs form the statistical benchmark pool (never mix unrelated trend items!)
+  const directOrIndirectInternal = scoredInternal.filter((r) => r.classification !== 'trend');
   const benchmarkPool =
     groupRows.length >= 5
       ? groupRows
       : categoryRows.length >= 3
       ? categoryRows
-      : scoredAnalogs;
+      : directOrIndirectInternal;
+
+  const directAnalogsTotal =
+    directOrIndirectInternal.filter((r) => r.classification === 'direct').length +
+    scoredExternal.filter((r) => r.classification === 'direct').length;
 
   const sufficiency: DataSufficiencyStatus =
-    !existsInDb || benchmarkPool.length < 5
+    activeRows.length === 0 && scoredExternal.length === 0
       ? 'Недостаточно данных'
-      : groupRows.length >= 5 || categoryRows.length >= 15
+      : benchmarkPool.length >= 15 || (existsInDb && groupRows.length >= 5)
       ? 'Достаточно данных'
-      : 'Ограниченная выборка';
+      : benchmarkPool.length >= 3 || scoredExternal.length >= 2
+      ? 'Ограниченная выборка'
+      : 'Недостаточно данных';
 
   const sufficiencyDetail =
-    sufficiency === 'Достаточно данных'
-      ? `В активной базе найдено ${benchmarkPool.length} релевантных исторических SKU.`
+    activeRows.length === 0 && scoredExternal.length === 0
+      ? 'Внутренняя база пуста и внешние источники не дали релевантных записей. Недостаточно данных для достоверной оценки.'
+      : sufficiency === 'Достаточно данных'
+      ? `Во внутренней базе найдено ${benchmarkPool.length} релевантных SKU категории «${effectiveCategory}».`
       : sufficiency === 'Ограниченная выборка'
-      ? `Найдено ${benchmarkPool.length} SKU в категории «${effectiveCategory}»; диапазон прогноза имеет повышенную неопределённость.`
-      : !existsInDb
-      ? `Категория «${effectiveCategory || 'не указана'}» отсутствует в загруженной базе.`
-      : `Слишком мало исторических позиций (${benchmarkPool.length} SKU) для статистически устойчивого ориентира.`;
+      ? `Внутренняя выборка: ${benchmarkPool.length} SKU; внешние аналоги: ${scoredExternal.length}. Расчёт носит характер предварительной оценки.`
+      : `Критически мало исторических данных по категории «${effectiveCategory || 'не указана'}» (${benchmarkPool.length} SKU).`;
 
-  // 7.3 Forecast with ranges
+  // Unit margin calculation
   const plannedUnitMarginRate =
-    input.price > 0 && input.costPrice >= 0 && input.costPrice < input.price
-      ? (input.price - input.costPrice) / input.price
-      : input.price > 0 && input.costPrice >= input.price
-      ? (input.price - input.costPrice) / input.price
-      : null;
+    input.price > 0 && input.costPrice >= 0 ? (input.price - input.costPrice) / input.price : null;
 
   const poolMedianStores = median(benchmarkPool.map((r) => r.stores)) || 0;
-  // Mild scale adjustment clamped to [0.4, 2.0] when store count is specified
-  const rawScaleRatio =
-    input.stores > 0 && poolMedianStores > 0 ? input.stores / poolMedianStores : 1;
+  const rawScaleRatio = input.stores > 0 && poolMedianStores > 0 ? input.stores / poolMedianStores : 1;
   const boundedScale = Math.min(2.0, Math.max(0.4, 0.5 + 0.5 * rawScaleRatio));
 
   const coef = buildEmpiricalCoefficients(activeRows);
   let mlProxyScore: number | null = null;
-  if (existsInDb && benchmarkPool.length >= 5 && validation.sufficientForTesting) {
+  if (existsInDb && benchmarkPool.length >= 10 && validation.sufficientForTesting) {
     const z =
       coef.intercept +
       (coef.cat[effectiveCategory] || 0) +
@@ -545,23 +737,28 @@ export function analyzeNewProduct(
     mlProxyScore = 1 / (1 + Math.exp(-z));
   }
 
-  const expectedRevenue30 =
-    benchmarkPool.length > 0 ? computeRange(benchmarkPool.map((r) => r.r30), boundedScale) : { low: null, median: null, high: null };
-  const expectedRevenue60 =
-    benchmarkPool.length > 0 ? computeRange(benchmarkPool.map((r) => r.r60), boundedScale) : { low: null, median: null, high: null };
-  const expectedRevenue90 =
-    benchmarkPool.length > 0 ? computeRange(benchmarkPool.map((r) => r.revenue), boundedScale) : { low: null, median: null, high: null };
+  const hasReliableHistory = benchmarkPool.length >= 3;
+  const isPreliminaryEstimate = benchmarkPool.length < 15 || !existsInDb;
 
-  const expectedQuantity =
-    benchmarkPool.length > 0
-      ? computeRange(
-          benchmarkPool.map((r) => {
-            if (r.quantity > 0) return r.quantity;
-            return input.price > 0 ? r.revenue / input.price : r.price > 0 ? r.revenue / r.price : 0;
-          }),
-          boundedScale
-        )
-      : { low: null, median: null, high: null };
+  const expectedRevenue30 = hasReliableHistory
+    ? computeRange(benchmarkPool.map((r) => r.r30), boundedScale)
+    : { low: null, median: null, high: null };
+  const expectedRevenue60 = hasReliableHistory
+    ? computeRange(benchmarkPool.map((r) => r.r60), boundedScale)
+    : { low: null, median: null, high: null };
+  const expectedRevenue90 = hasReliableHistory
+    ? computeRange(benchmarkPool.map((r) => r.revenue), boundedScale)
+    : { low: null, median: null, high: null };
+
+  const expectedQuantity = hasReliableHistory
+    ? computeRange(
+        benchmarkPool.map((r) => {
+          if (r.quantity > 0) return r.quantity;
+          return input.price > 0 ? r.revenue / input.price : r.price > 0 ? r.revenue / r.price : 0;
+        }),
+        boundedScale
+      )
+    : { low: null, median: null, high: null };
 
   const analogMedianMarginRate = median(benchmarkPool.map((r) => r.rate));
   const effectiveMarginRate = plannedUnitMarginRate ?? analogMedianMarginRate;
@@ -581,11 +778,56 @@ export function analyzeNewProduct(
         : null,
   };
 
+  // Price comparison using ONLY unit-compatible direct/indirect analogs (internal + external with prices)
+  const compatiblePricedInternal = directOrIndirectInternal.filter(
+    (r) => r.price > 0 && (r.unitCompatible || r.packageUnit === null)
+  );
+  const compatiblePricedExternal = scoredExternal.filter(
+    (ext) => ext.classification !== 'trend' && ext.price !== null && ext.price > 0 && ext.unitCompatible
+  );
+
+  const packagePricesPool = [
+    ...compatiblePricedInternal.filter((r) => r.unitCompatible || !input.packageSize).map((r) => r.price),
+    ...compatiblePricedExternal.map((e) => e.price as number),
+  ];
+
+  const unitPer100Pool = [
+    ...directOrIndirectInternal
+      .filter((r) => r.unitCompatible && r.unitBreakdown.per100Price !== null)
+      .map((r) => r.unitBreakdown.per100Price as number),
+    ...compatiblePricedExternal
+      .filter((e) => e.unitBreakdown.per100Price !== null)
+      .map((e) => e.unitBreakdown.per100Price as number),
+  ];
+
+  const unitPerBasePool = [
+    ...directOrIndirectInternal
+      .filter((r) => r.unitCompatible && r.unitBreakdown.perBasePrice !== null)
+      .map((r) => r.unitBreakdown.perBasePrice as number),
+    ...compatiblePricedExternal
+      .filter((e) => e.unitBreakdown.perBasePrice !== null)
+      .map((e) => e.unitBreakdown.perBasePrice as number),
+  ];
+
+  const analogMedianPer100 = median(unitPer100Pool);
+  const analogMedianPerBase = median(unitPerBasePool);
+  const analogMedianPrice = median(packagePricesPool.length > 0 ? packagePricesPool : benchmarkPool.map((r) => r.price));
+
+  const demandLevel: LaunchForecast['demandLevel'] =
+    expectedQuantity.median === null
+      ? 'Неопределённый / низкий'
+      : expectedQuantity.median >= 5000
+      ? 'Высокий (прогноз)'
+      : 'Умеренный (прогноз)';
+
   const forecast: LaunchForecast = {
+    isPreliminaryEstimate,
     methodLabel:
-      mlProxyScore !== null
-        ? 'Статистический диапазон по аналогам (P25–P75) + пре-лонч логистический прокси-скор'
-        : 'Статистический ориентир по аналогам (P25–P75)',
+      !hasReliableHistory
+        ? 'Недостаточно исторических продаж — расчёт ограничен экономикой ТЗ и внешними аналогами'
+        : mlProxyScore !== null
+        ? 'Статистический прогноз по аналогам (P25–P75) + ML-модель на исторических продажах'
+        : 'Предварительная экспертно-расчётная оценка по доступным аналогам (P25–P75)',
     mlProxyScore,
     expectedQuantity,
     expectedRevenue30,
@@ -594,22 +836,43 @@ export function analyzeNewProduct(
     expectedGrossProfit,
     expectedMarginRate: effectiveMarginRate,
     plannedUnitMarginRate,
+    estimatedPriceBand: {
+      packageLow: quantile(packagePricesPool, 0.25),
+      packageHigh: quantile(packagePricesPool, 0.75),
+      unitLow: quantile(unitPerBasePool, 0.25),
+      unitHigh: quantile(unitPerBasePool, 0.75),
+      unitLabel: inputUnitBreakdown.perBaseLabel,
+    },
+    demandLevel,
   };
 
-  // 7.4 Risk analysis
+  // Risks check
   const risks: RiskItem[] = [];
-  const priceP25 = quantile(benchmarkPool.map((r) => r.price), 0.25);
-  const priceP75 = quantile(benchmarkPool.map((r) => r.price), 0.75);
+  const priceP25 = quantile(packagePricesPool, 0.25);
+  const priceP75 = quantile(packagePricesPool, 0.75);
+  const unitBaseP75 = quantile(unitPerBasePool, 0.75);
+  const unitBaseP25 = quantile(unitPerBasePool, 0.25);
   const storesP25 = quantile(benchmarkPool.map((r) => r.stores), 0.25);
   const storesP75 = quantile(benchmarkPool.map((r) => r.stores), 0.75);
   const marginP25 = quantile(benchmarkPool.map((r) => r.rate), 0.25);
 
-  if (input.price > 0 && priceP75 !== null && priceP75 > 0 && input.price > priceP75 * 1.25) {
+  const unitPriceTooHigh =
+    inputUnitBreakdown.perBasePrice !== null &&
+    unitBaseP75 !== null &&
+    unitBaseP75 > 0 &&
+    inputUnitBreakdown.perBasePrice > unitBaseP75 * 1.25;
+
+  const pkgPriceTooHigh =
+    input.price > 0 && priceP75 !== null && priceP75 > 0 && input.price > priceP75 * 1.25;
+
+  if (unitPriceTooHigh || pkgPriceTooHigh) {
     risks.push({
       code: 'high_price',
       severity: 'high',
-      title: 'Слишком высокая цена относительно аналогов',
-      detail: `Плановая цена ${formatRubles(input.price)} заметно выше верхнего квартиля аналогов (${formatRubles(priceP75)}).`,
+      title: 'Цена выше конкурентного диапазона сопоставимых аналогов',
+      detail: unitPriceTooHigh
+        ? `Удельная цена ${formatRubles(inputUnitBreakdown.perBasePrice)} ${inputUnitBreakdown.perBaseLabel || ''} выше верхнего квартиля аналогов (${formatRubles(unitBaseP75)}).`
+        : `Цена упаковки ${formatRubles(input.price)} заметно выше P75 аналогов (${formatRubles(priceP75)}).`,
     });
   }
 
@@ -618,7 +881,7 @@ export function analyzeNewProduct(
       code: 'critical_margin',
       severity: 'high',
       title: 'Критически низкая или отрицательная маржинальность',
-      detail: `По заданной цене и себестоимости маржинальность составляет ${formatPercent(plannedUnitMarginRate)}.`,
+      detail: `При цене ${formatRubles(input.price)} и себестоимости ${formatRubles(input.costPrice)} маржа составляет ${formatPercent(plannedUnitMarginRate)}.`,
     });
   } else if (
     plannedUnitMarginRate !== null &&
@@ -627,8 +890,8 @@ export function analyzeNewProduct(
     risks.push({
       code: 'low_margin',
       severity: 'warn',
-      title: 'Низкая маржинальность относительно категории',
-      detail: `Плановая маржа ${formatPercent(plannedUnitMarginRate)} ниже нижней границы аналогов (${formatPercent(marginP25)}).`,
+      title: 'Сниженная маржинальность относительно аналогов',
+      detail: `Плановая маржа ${formatPercent(plannedUnitMarginRate)} ниже целевого порога (${marginP25 !== null ? formatPercent(marginP25) : '28%'}).`,
     });
   }
 
@@ -636,27 +899,27 @@ export function analyzeNewProduct(
     risks.push({
       code: 'weak_category',
       severity: 'high',
-      title: 'Слабая историческая выживаемость в категории',
-      detail: `Лишь ${formatPercent(successCount / categoryRows.length)} исторических новинок категории показали положительную динамику.`,
+      title: 'Слабая историческая устойчивость в категории',
+      detail: `Только ${formatPercent(successCount / categoryRows.length)} SKU категории показали положительную динамику 61–90 дн.`,
     });
   }
 
   const seasonMatches = (existsInDb ? categoryRows : activeRows).filter((r) => r.season === input.season);
-  if (seasonMatches.length < 5) {
+  if (activeRows.length > 0 && seasonMatches.length < 5) {
     risks.push({
       code: 'season_risk',
       severity: 'warn',
       title: `Недостаточно данных по сезону «${input.season}»`,
-      detail: `В базе найдено только ${seasonMatches.length} SKU для сезона «${input.season}». Возможен сезонный сдвиг спроса.`,
+      detail: `В активной базе только ${seasonMatches.length} SKU для сезона «${input.season}».`,
     });
   }
 
-  if (scoredAnalogs.length < 5) {
+  if (directAnalogsTotal < 3) {
     risks.push({
-      code: 'few_analogs',
+      code: 'few_direct_analogs',
       severity: 'warn',
-      title: 'Мало близких исторических аналогов',
-      detail: `Найдено ${scoredAnalogs.length} сопоставимых позиций. Оценка не может полностью опираться на историю.`,
+      title: 'Мало прямых аналогов (высокая вкусовая/рыночная новизна)',
+      detail: `Найдено ${directAnalogsTotal} прямых аналогов. Спрос на необычную рецептуру или формат не подтверждён прямыми продажами.`,
     });
   }
 
@@ -665,58 +928,78 @@ export function analyzeNewProduct(
       risks.push({
         code: 'small_scale',
         severity: 'warn',
-        title: 'Слишком узкий масштаб запуска',
-        detail: `Запланировано ${formatInt(input.stores)} тт (ниже P25 аналогов ${formatInt(storesP25)} тт) — высокая дисперсия продаж.`,
+        title: 'Узкий охват запуска',
+        detail: `Запланировано ${formatInt(input.stores)} тт (ниже P25 аналогов ${formatInt(storesP25)} тт).`,
       });
-    } else if (input.stores > storesP75 * 1.6 && scoredAnalogs.length < 5) {
+    } else if (input.stores > storesP75 * 1.6 && directAnalogsTotal < 5) {
       risks.push({
         code: 'oversized_scale',
         severity: 'warn',
-        title: 'Агрессивный масштаб для слабо подтверждённого концепта',
-        detail: `Запланировано ${formatInt(input.stores)} тт при малом числе прямых аналогов.`,
+        title: 'Высокий риск широкого старта без прямых аналогов',
+        detail: `Запланирован охват ${formatInt(input.stores)} тт при недостатке прямых подтверждённых аналогов.`,
       });
     }
-  }
-
-  const ratedAnalogs = benchmarkPool.filter((r) => r.rating !== null && r.rating > 0);
-  if (benchmarkPool.length > 0 && ratedAnalogs.length === 0) {
-    risks.push({
-      code: 'no_ratings',
-      severity: 'info',
-      title: 'Отсутствуют покупательские оценки у аналогов',
-      detail: 'В загруженной таблице нет данных по рейтингу/отзывам для проверки удовлетворённости качеством.',
-    });
   }
 
   if (sufficiency !== 'Достаточно данных') {
     risks.push({
       code: 'insufficient_sample',
-      severity: 'warn',
-      title: 'Недостаточная историческая выборка',
+      severity: activeRows.length === 0 ? 'high' : 'warn',
+      title: 'Недостаточный объём исторических данных',
       detail: sufficiencyDetail,
     });
   }
 
-  // 8. Comparison rows
+  // Comparison rows including normalized unit price metrics!
   const analogMedianRevenue = median(benchmarkPool.map((r) => r.revenue));
   const analogMedianQty = median(benchmarkPool.map((r) => r.quantity));
-  const analogMedianPrice = median(benchmarkPool.map((r) => r.price));
   const analogMedianMargin = median(benchmarkPool.map((r) => r.rate));
   const analogMedianStores = median(benchmarkPool.map((r) => r.stores));
 
   const comparisonRows: ComparisonMetricRow[] = [
     {
-      metric: 'Цена',
+      metric: 'Цена за упаковку',
       newProductValue: input.price > 0 ? formatRubles(input.price) : 'Не задана',
       analogMedianValue: formatRubles(analogMedianPrice),
       newNumeric: input.price > 0 ? input.price : null,
       analogNumeric: analogMedianPrice,
       unit: '₽',
+      originNote: 'Сопоставление в одной размерности упаковки',
     },
+    ...(inputUnitBreakdown.per100Label
+      ? [
+          {
+            metric: `Цена ${inputUnitBreakdown.per100Label}`,
+            newProductValue:
+              inputUnitBreakdown.per100Price !== null ? formatRubles(inputUnitBreakdown.per100Price) : '—',
+            analogMedianValue:
+              analogMedianPer100 !== null ? formatRubles(analogMedianPer100) : 'Нет сопоставимой фасовки',
+            newNumeric: inputUnitBreakdown.per100Price,
+            analogNumeric: analogMedianPer100,
+            unit: '₽',
+            originNote: 'Пересчёт по весу/объёму',
+          },
+        ]
+      : []),
+    ...(inputUnitBreakdown.perBaseLabel
+      ? [
+          {
+            metric: `Цена ${inputUnitBreakdown.perBaseLabel}`,
+            newProductValue:
+              inputUnitBreakdown.perBasePrice !== null ? formatRubles(inputUnitBreakdown.perBasePrice) : '—',
+            analogMedianValue:
+              analogMedianPerBase !== null ? formatRubles(analogMedianPerBase) : 'Нет сопоставимой фасовки',
+            newNumeric: inputUnitBreakdown.perBasePrice,
+            analogNumeric: analogMedianPerBase,
+            unit: '₽',
+            originNote: 'Приведённая базовая стоимость',
+          },
+        ]
+      : []),
     {
       metric: 'Выручка 90 дней',
       newProductValue:
-        expectedRevenue90.median !== null ? `прогноз ~${formatMoney(expectedRevenue90.median)}` : '—',
+        expectedRevenue90.median !== null ? `ориентир ~${formatMoney(expectedRevenue90.median)}` : 'Нет базы',
       analogMedianValue: formatMoney(analogMedianRevenue),
       newNumeric: expectedRevenue90.median,
       analogNumeric: analogMedianRevenue,
@@ -725,7 +1008,7 @@ export function analyzeNewProduct(
     {
       metric: 'Продажи (шт.)',
       newProductValue:
-        expectedQuantity.median !== null ? `прогноз ~${formatInt(expectedQuantity.median)} шт.` : '—',
+        expectedQuantity.median !== null ? `ориентир ~${formatInt(expectedQuantity.median)} шт.` : 'Нет базы',
       analogMedianValue: analogMedianQty !== null ? `${formatInt(analogMedianQty)} шт.` : '—',
       newNumeric: expectedQuantity.median,
       analogNumeric: analogMedianQty,
@@ -733,8 +1016,7 @@ export function analyzeNewProduct(
     },
     {
       metric: 'Маржинальность',
-      newProductValue:
-        effectiveMarginRate !== null ? formatPercent(effectiveMarginRate) : 'Не задана',
+      newProductValue: effectiveMarginRate !== null ? formatPercent(effectiveMarginRate) : 'Не задана',
       analogMedianValue: formatPercent(analogMedianMargin),
       newNumeric: effectiveMarginRate !== null ? effectiveMarginRate * 100 : null,
       analogNumeric: analogMedianMargin !== null ? analogMedianMargin * 100 : null,
@@ -750,62 +1032,283 @@ export function analyzeNewProduct(
     },
   ];
 
-  // 7.5 Final multi-criteria decision engine
+  // Final multi-criteria decision
   const decision = buildLaunchDecision({
     input,
+    activeRowsCount: activeRows.length,
     sufficiency,
     categoryAnalysis,
-    analogsCount: scoredAnalogs.length,
+    directAnalogsTotal,
+    externalAnalogsCount: scoredExternal.length,
     forecast,
     risks,
-    priceP25,
-    priceP75,
-    marginP25,
+    priceTooHigh: unitPriceTooHigh || pkgPriceTooHigh,
   });
+
+  // Price position label
+  let pricePosition: StructuredConclusion['pricePosition'] = 'Недостаточно данных для сравнения';
+  if (inputUnitBreakdown.perBasePrice !== null && unitBaseP25 !== null && unitBaseP75 !== null) {
+    pricePosition =
+      inputUnitBreakdown.perBasePrice < unitBaseP25
+        ? 'Ниже аналогов'
+        : inputUnitBreakdown.perBasePrice > unitBaseP75
+        ? 'Выше аналогов'
+        : 'В пределах аналогов';
+  } else if (input.price > 0 && priceP25 !== null && priceP75 !== null) {
+    pricePosition =
+      input.price < priceP25
+        ? 'Ниже аналогов'
+        : input.price > priceP75
+        ? 'Выше аналогов'
+        : 'В пределах аналогов';
+  }
+
+  // Contradictions across internal/external/economics
+  const contradictions = [...decision.contradictions];
+  const extPriced = compatiblePricedExternal.filter((e) => e.unitBreakdown.perBasePrice !== null);
+  if (extPriced.length > 0 && unitPerBasePool.length > 0 && analogMedianPerBase !== null) {
+    const extMed = median(extPriced.map((e) => e.unitBreakdown.perBasePrice));
+    if (
+      extMed !== null &&
+      analogMedianPerBase > 0 &&
+      Math.abs(extMed - analogMedianPerBase) / analogMedianPerBase > 0.35
+    ) {
+      contradictions.push(
+        `Расхождение между источниками: приведённая цена во внешних источниках (${formatRubles(extMed)} ${
+          inputUnitBreakdown.perBaseLabel || ''
+        }) заметно отличается от медианы внутренней базы.`
+      );
+    }
+  }
+
+  const pastInCat = (externalContext?.pastExpertAssessments || []).filter(
+    (e) => e.categoryName.toLowerCase() === (effectiveCategory || '').toLowerCase()
+  );
+  const expertContextNote =
+    pastInCat.length > 0
+      ? `В памяти системы сохранено ${pastInCat.length} прошлых экспертных решений менеджеров в категории «${effectiveCategory}» (последнее: «${pastInCat[0].managerDecision}»).`
+      : null;
+
+  const missingData: string[] = [];
+  if (activeRows.length === 0) missingData.push('Не загружена внутренняя таблица исторических продаж.');
+  if (!existsInDb && activeRows.length > 0) missingData.push(`Категория «${effectiveCategory}» отсутствует во внутренней БД.`);
+  if (input.packageSize <= 0) missingData.push('Не указан вес или объём упаковки для пересчёта на 100 г / 1 кг.');
+  if (input.price <= 0 || input.costPrice <= 0) missingData.push('Не заданы цена или себестоимость для расчёта маржи.');
+  if ((externalContext?.sourceLogs || []).length === 0 && rawExternalPool.length === 0) {
+    missingData.push('Внешние источники не подключены или не синхронизированы.');
+  } else if (scoredExternal.some((e) => e.price === null)) {
+    missingData.push('Часть внешних каталогов (например, Open Food Facts) не содержит розничных цен и объёмов продаж.');
+  }
+
+  const externalLogs = externalContext?.sourceLogs || [];
+  const dataBasis: string[] = [
+    activeRows.length > 0
+      ? `Внутренняя база «${sourceLabel}»: ${formatInt(activeRows.length)} SKU (в категории: ${categoryRows.length})`
+      : 'Внутренняя база: не загружена (0 SKU)',
+    `Внешние записи для сопоставления: ${rawExternalPool.length} (найдено релевантных: ${scoredExternal.length})`,
+    ...(inputUnitBreakdown.per100Price !== null || inputUnitBreakdown.perBasePrice !== null
+      ? [
+          `Пересчёт единиц измерения (${inputUnitBreakdown.packageDisplay}): ${
+            inputUnitBreakdown.per100Price !== null
+              ? `${formatRubles(inputUnitBreakdown.per100Price)} ${inputUnitBreakdown.per100Label}, `
+              : ''
+          }${formatRubles(inputUnitBreakdown.perBasePrice)} ${inputUnitBreakdown.perBaseLabel || ''}`,
+        ]
+      : []),
+  ];
+
+  const reliabilityLabel: ExplainabilityReport['reliabilityLabel'] =
+    sufficiency === 'Достаточно данных' && activeRows.length >= 20
+      ? 'Высокая (историческая БД)'
+      : sufficiency === 'Ограниченная выборка'
+      ? 'Умеренная (смешанные данные)'
+      : 'Низкая (предварительная экспертная оценка)';
+
+  const advantages: string[] = [];
+  if (input.competitiveAdvantages.trim()) {
+    advantages.push(input.competitiveAdvantages.trim());
+  }
+  if (input.ingredients.trim()) {
+    advantages.push(`Указанный состав/ингредиенты: ${input.ingredients.trim()}`);
+  }
+  if (plannedUnitMarginRate !== null && plannedUnitMarginRate >= 0.4) {
+    advantages.push(`Высокая расчётная маржинальность единицы (${formatPercent(plannedUnitMarginRate)})`);
+  }
+  if (pricePosition === 'Ниже аналогов') {
+    advantages.push('Конкурентная цена ниже нижнего квартиля сопоставимых аналогов');
+  }
+  if (scoredExternal.filter((e) => e.classification === 'trend').length > 0) {
+    advantages.push('Во внешних источниках присутствуют товары с похожим нишевым/растительным трендом');
+  }
+  if (advantages.length === 0) {
+    advantages.push('Потенциальная новизна для полки — требует подтверждения качественными данными и дегустацией');
+  }
+
+  const whatToCheck: string[] = [
+    'Провести дегустацию и фокус-опрос покупателей по вкусу, составу и внешнему виду.',
+    ...(input.stores > 0
+      ? [`Ограничить пилотную партию (${Math.min(80, Math.max(20, Math.round(input.stores * 0.35)))} тт) на 30 дней.`]
+      : ['Зафиксировать минимальный пилотный охват (20–50 тт) и целевое списание на старте.']),
+    ...(missingData.length > 0 ? ['Дополнить недостающие данные (вес/цена/исторические продажи категории).'] : []),
+  ];
+
+  const structuredConclusion: StructuredConclusion = {
+    productTitle: input.name || 'Новый продукт',
+    marketAnalogsSummary:
+      scoredInternal.length + scoredExternal.length > 0
+        ? `Найдено ${scoredInternal.length} во внутренней базе и ${scoredExternal.length} во внешних источниках (прямых: ${directAnalogsTotal}).`
+        : 'Прямые рыночные аналоги не найдены ни во внутренней базе, ни в подключённых внешних источниках.',
+    internalDbSummary:
+      activeRows.length === 0
+        ? 'Внутренняя база данных не загружена.'
+        : existsInDb
+        ? `Категория «${categoryAnalysis.categoryName}»: ${categoryAnalysis.historicalCount} SKU, медиана выручки ${formatMoney(
+            categoryAnalysis.medianRevenue
+          )}, медиана маржи ${formatPercent(categoryAnalysis.medianMarginRate)}.`
+        : `Категория «${categoryAnalysis.categoryName}» отсутствует во внутренней базе (${activeRows.length} SKU).`,
+    externalMarketSummary:
+      scoredExternal.length > 0
+        ? `Внешние источники (${uniqueSorted(scoredExternal.map((e) => e.sourceName)).join(', ')}): ${scoredExternal.length} товаров (прямых: ${
+            scoredExternal.filter((e) => e.classification === 'direct').length
+          }, косвенных: ${scoredExternal.filter((e) => e.classification === 'indirect').length}, трендовых: ${
+            scoredExternal.filter((e) => e.classification === 'trend').length
+          }).`
+        : externalLogs.length > 0
+        ? 'Проверенные внешние источники не вернули релевантных товаров или были недоступны.'
+        : 'Внешние источники не подключены или не проверялись.',
+    pricePosition,
+    advantages,
+    risks: risks.map((r) => `${r.title}: ${r.detail}`),
+    whatToCheck,
+    preliminaryRecommendation: `${decision.code}. ${decision.why.join(' ')}`,
+  };
+
+  const explainability: ExplainabilityReport = {
+    dataBasis,
+    internalAnalogsUsedCount: scoredInternal.length,
+    externalAnalogsUsedCount: scoredExternal.length,
+    externalSourcesChecked: externalLogs,
+    missingData,
+    reliabilityLabel,
+    contradictions,
+    expertContextNote,
+    provenanceBreakdown: {
+      factualInternal: [
+        activeRows.length > 0
+          ? `${categoryAnalysis.historicalCount} исторических SKU категории из «${sourceLabel}»`
+          : 'Исторические продажи отсутствуют',
+        ...(analogMedianRevenue !== null ? [`Медианная фактическая выручка аналогов 90 дн.: ${formatMoney(analogMedianRevenue)}`] : []),
+      ],
+      externalMarket: [
+        `${scoredExternal.length} реальных карточек из внешних каталогов/API`,
+        ...(extPriced.length > 0
+          ? [`Цены найдены у ${extPriced.length} внешних аналогов`]
+          : ['Цены во внешних источниках отсутствуют или не сопоставимы по фасовке']),
+      ],
+      calculated: [
+        ...(plannedUnitMarginRate !== null
+          ? [`Расчётная юнит-маржа из цены и себестоимости: ${formatPercent(plannedUnitMarginRate)}`]
+          : []),
+        ...(inputUnitBreakdown.per100Price !== null
+          ? [`Приведённая стоимость: ${formatRubles(inputUnitBreakdown.per100Price)} ${inputUnitBreakdown.per100Label}`]
+          : []),
+        ...(inputUnitBreakdown.perBasePrice !== null
+          ? [`Приведённая базовая стоимость: ${formatRubles(inputUnitBreakdown.perBasePrice)} ${inputUnitBreakdown.perBaseLabel}`]
+          : []),
+      ],
+      forecastedOrAssumed: [
+        forecast.isPreliminaryEstimate
+          ? 'Диапазоны выручки/спроса имеют статус предварительной экспертной оценки из-за ограниченной выборки.'
+          : 'Прогноз выручки P25–P75 рассчитан по историческим когортам похожих SKU.',
+      ],
+    },
+  };
 
   return {
     analyzedAt: new Date().toISOString(),
     sourceLabel,
     inputSnapshot: input,
+    inputUnitBreakdown,
     sufficiency,
     sufficiencyDetail,
     categoryAnalysis,
-    analogs: scoredAnalogs,
+    analogs: scoredInternal,
+    externalAnalogs: scoredExternal,
     forecast,
     risks,
     comparisonRows,
-    decision,
+    structuredConclusion,
+    explainability,
+    decision: {
+      ...decision,
+      contradictions,
+    },
   };
 }
 
 function buildLaunchDecision(ctx: {
   input: LaunchInput;
+  activeRowsCount: number;
   sufficiency: DataSufficiencyStatus;
   categoryAnalysis: CategoryAnalysis;
-  analogsCount: number;
+  directAnalogsTotal: number;
+  externalAnalogsCount: number;
   forecast: LaunchForecast;
   risks: RiskItem[];
-  priceP25: number | null;
-  priceP75: number | null;
-  marginP25: number | null;
+  priceTooHigh: boolean;
 }): LaunchAnalysisResult['decision'] {
-  const { input, sufficiency, categoryAnalysis, analogsCount, forecast, risks, priceP75 } = ctx;
+  const {
+    input,
+    activeRowsCount,
+    sufficiency,
+    categoryAnalysis,
+    directAnalogsTotal,
+    externalAnalogsCount,
+    forecast,
+    risks,
+    priceTooHigh,
+  } = ctx;
   const why: string[] = [];
   const riskLines = risks.map((r) => `${r.title}: ${r.detail}`);
   const recommendations: string[] = [];
   const contradictions: string[] = [];
 
-  if (sufficiency === 'Недостаточно данных' && !categoryAnalysis.existsInDb && analogsCount < 3) {
+  if (
+    sufficiency === 'Недостаточно данных' &&
+    activeRowsCount === 0 &&
+    externalAnalogsCount === 0
+  ) {
     return {
       code: 'НЕДОСТАТОЧНО ДАННЫХ ДЛЯ РЕКОМЕНДАЦИИ',
       why: [
-        `Категория «${categoryAnalysis.categoryName}» не представлена в активной базе данных.`,
-        'В загруженных таблицах найдено менее 3 сопоставимых исторических аналогов.',
+        'Внутренняя база данных не загружена, а внешние источники не подключены или не вернули аналоги.',
+        'Без фактических продаж или рыночных цен выдача достоверного прогноза невозможна.',
       ],
-      risks: riskLines.length > 0 ? riskLines : ['Отсутствует историческая база для прогноза.'],
+      risks: riskLines,
       recommendations: [
-        'Загрузите релевантные исторические таблицы в разделе «База данных» либо выберите ближайшую категорию для ориентира.',
-        'При наличии бизнес-гипотезы проведите ограниченный пилот в 20–50 торговых точках и соберите фактические продажи за 30 дней.',
+        'Загрузите Excel/CSV-таблицу продаж или подключите внешние источники в разделе «База данных».',
+        'После подключения данных повторно запустите анализ новинки.',
+      ],
+      contradictions: [],
+    };
+  }
+
+  if (
+    sufficiency === 'Недостаточно данных' &&
+    !categoryAnalysis.existsInDb &&
+    directAnalogsTotal < 2 &&
+    externalAnalogsCount < 2
+  ) {
+    return {
+      code: 'НЕДОСТАТОЧНО ДАННЫХ ДЛЯ РЕКОМЕНДАЦИИ',
+      why: [
+        `Категория «${categoryAnalysis.categoryName}» отсутствует во внутренней базе данных.`,
+        'Во внутренних и внешних источниках недостаточно прямых аналогов для достоверного вывода.',
+      ],
+      risks: riskLines,
+      recommendations: [
+        'Подключите дополнительные таблицы продаж или внешние каталоги с ценами по этой категории.',
+        'При наличии бизнес-гипотезы проведите закрытую дегустацию и пилот в 20–40 магазинах.',
       ],
       contradictions: [],
     };
@@ -817,26 +1320,26 @@ function buildLaunchDecision(ctx: {
       : 0;
   const unitMargin = forecast.plannedUnitMarginRate;
   const catMargin = categoryAnalysis.medianMarginRate;
-  const priceTooHigh = Boolean(input.price > 0 && priceP75 !== null && priceP75 > 0 && input.price > priceP75 * 1.25);
   const criticalMargin = unitMargin !== null && unitMargin <= 0.15;
   const lowMargin = unitMargin !== null && unitMargin < 0.28;
-  const strongCategory = categoryAnalysis.existsInDb && catSuccessShare >= 0.65 && categoryAnalysis.historicalCount >= 10;
-  const weakCategory = categoryAnalysis.existsInDb && categoryAnalysis.historicalCount >= 5 && catSuccessShare < 0.45;
+  const strongCategory =
+    categoryAnalysis.existsInDb && catSuccessShare >= 0.65 && categoryAnalysis.historicalCount >= 10;
+  const weakCategory =
+    categoryAnalysis.existsInDb && categoryAnalysis.historicalCount >= 5 && catSuccessShare < 0.45;
 
-  // Detect contradictions explicitly
   if (strongCategory && (criticalMargin || lowMargin)) {
     contradictions.push(
-      `Противоречие: категория показывает сильную историю (${formatPercent(catSuccessShare)} успешных), но плановая маржинальность новинки низкая (${formatPercent(unitMargin)}).`
+      `Противоречие: категория показывает сильную динамику (${formatPercent(catSuccessShare)} успешных), но расчётная маржа новинки низкая (${formatPercent(unitMargin)}).`
     );
   }
   if (strongCategory && priceTooHigh) {
     contradictions.push(
-      `Противоречие: категория перспективна, но плановая цена (${formatRubles(input.price)}) превышает 75-й перцентиль аналогов (${formatRubles(priceP75)}).`
+      'Противоречие: категория востребована, однако цена новинки (за упаковку или за 100 г/1 кг) выше верхнего квартиля аналогов.'
     );
   }
   if (weakCategory && unitMargin !== null && unitMargin >= 0.45) {
     contradictions.push(
-      `Противоречие: высокая расчётная маржа (${formatPercent(unitMargin)}) сочетается со слабой исторической выживаемостью категории (${formatPercent(catSuccessShare)}).`
+      `Противоречие: высокая плановая маржа (${formatPercent(unitMargin)}) при слабой исторической выживаемости категории (${formatPercent(catSuccessShare)}).`
     );
   }
 
@@ -845,26 +1348,25 @@ function buildLaunchDecision(ctx: {
   if (criticalMargin && weakCategory) {
     code = 'НЕ РЕКОМЕНДУЕТСЯ ЗАПУСК';
     why.push('Плановая экономика не обеспечивает достаточной маржи (≤ 15%).');
-    why.push(`Категория демонстрирует низкую долю успешных запусков (${formatPercent(catSuccessShare)}).`);
-    recommendations.push('Отказаться от запуска в текущей конфигурации или радикально пересмотреть рецептуру и закупочную цену.');
+    why.push(`Категория показывает низкую долю успешных запусков (${formatPercent(catSuccessShare)}).`);
+    recommendations.push('Отказаться от запуска или полностью пересмотреть закупочную себестоимость.');
   } else if (criticalMargin || (priceTooHigh && lowMargin)) {
     code = 'НЕОБХОДИМО ИЗМЕНИТЬ ПАРАМЕТРЫ';
     why.push(
       criticalMargin
         ? `Себестоимость (${formatRubles(input.costPrice)}) при цене (${formatRubles(input.price)}) даёт неприемлемую маржу ${formatPercent(unitMargin)}.`
-        : 'Одновременно завышена цена относительно аналогов и снижена расчётная маржинальность.'
+        : 'Цена превышает рынок при недостаточной маржинальности.'
     );
-    if (strongCategory) why.push('Сама категория при этом востребована — потенциал есть при корректировке цены/себестоимости.');
-    recommendations.push('Пересчитать себестоимость с поставщиком или скорректировать полочную цену до диапазона аналогов.');
-    recommendations.push('Повторно проанализировать новинку после изменения цены или себестоимости.');
-  } else if (weakCategory && analogsCount < 5) {
+    recommendations.push('Снизить себестоимость либо скорректировать цену / вес упаковки до диапазона аналогов.');
+    recommendations.push('Повторно запустить расчёт после изменения параметров.');
+  } else if (weakCategory && directAnalogsTotal < 3) {
     code = 'НЕ РЕКОМЕНДУЕТСЯ ЗАПУСК';
-    why.push(`Слабые исторические показатели категории (${formatPercent(catSuccessShare)}).`);
-    why.push('Отсутствуют сильные аналоги, подтверждающие устойчивый спрос.');
-    recommendations.push('Не запускать в сеть без дополнительного качественного исследования покупательского спроса.');
+    why.push(`Низкая историческая выживаемость в категории (${formatPercent(catSuccessShare)}).`);
+    why.push('Отсутствуют прямые аналоги, подтверждающие устойчивый спрос.');
+    recommendations.push('Не выводить в сеть без предварительного тестирования концепции на фокус-группе.');
   } else if (
     strongCategory &&
-    analogsCount >= 5 &&
+    directAnalogsTotal >= 4 &&
     sufficiency === 'Достаточно данных' &&
     !priceTooHigh &&
     !lowMargin &&
@@ -872,29 +1374,43 @@ function buildLaunchDecision(ctx: {
     risks.filter((r) => r.severity === 'high').length === 0
   ) {
     code = 'РЕКОМЕНДУЕТСЯ ЗАПУСК';
-    why.push(`Категория показывает сильные исторические результаты (${formatPercent(catSuccessShare)} успешных на ${categoryAnalysis.historicalCount} SKU).`);
-    if (unitMargin !== null) why.push(`Плановая маржинальность (${formatPercent(unitMargin)}) соответствует экономике категории.`);
-    why.push(`Найдено ${analogsCount} сопоставимых исторических аналогов в базе.`);
-    if (!priceTooHigh && input.price > 0) why.push('Плановая цена попадает в конкурентный рыночный диапазон аналогов.');
-    recommendations.push('Утвердить запуск согласно плановой географии, обеспечив контроль доступности на полке в первые 30 дней.');
-    recommendations.push('Зафиксировать параметры ТЗ и проверить фактическую динамику на 30-й и 60-й день.');
+    why.push(
+      `Категория показывает сильные исторические результаты (${formatPercent(catSuccessShare)} успешных на ${categoryAnalysis.historicalCount} SKU).`
+    );
+    if (unitMargin !== null) {
+      why.push(`Плановая маржинальность (${formatPercent(unitMargin)}) соответствует экономике категории.`);
+    }
+    why.push(`Найдено ${directAnalogsTotal} прямых сопоставимых аналогов.`);
+    recommendations.push('Утвердить запуск с контролем доступности на полке в первые 30 дней.');
   } else if (priceTooHigh || lowMargin) {
     code = 'НЕОБХОДИМО ИЗМЕНИТЬ ПАРАМЕТРЫ';
-    if (priceTooHigh) why.push(`Плановая цена (${formatRubles(input.price)}) выше диапазона большинства аналогов.`);
-    if (lowMargin) why.push(`Маржинальность (${formatPercent(unitMargin)}) ниже целевого порога категории.`);
-    recommendations.push('Сблизить цену или себестоимость с медианой аналогов перед выходом на тест.');
-    recommendations.push('После корректировки провести тестовый запуск в ограниченном числе магазинов.');
+    if (priceTooHigh) why.push('Цена (в пересчёте на упаковку или базовую единицу) выше конкурентного диапазона аналогов.');
+    if (lowMargin) why.push(`Маржинальность (${formatPercent(unitMargin)}) ниже целевого уровня.`);
+    recommendations.push('Сблизить цену или фасовку (вес/объём) с медианой прямых аналогов.');
+    recommendations.push('После корректировки параметров провести тестовый запуск в ограниченном числе магазинов.');
   } else {
     code = 'РЕКОМЕНДУЕТСЯ ТЕСТОВЫЙ ЗАПУСК';
     if (categoryAnalysis.existsInDb) {
-      why.push(`Категория «${categoryAnalysis.categoryName}» имеет ${categoryAnalysis.historicalCount} исторических SKU (успешных: ${formatPercent(catSuccessShare)}).`);
+      why.push(
+        `Во внутренней базе категория «${categoryAnalysis.categoryName}» содержит ${categoryAnalysis.historicalCount} SKU (успешных: ${formatPercent(catSuccessShare)}).`
+      );
     }
-    if (analogsCount > 0) why.push(`Подобраны ${analogsCount} сопоставимых аналогов из актуальной базы.`);
-    if (unitMargin !== null) why.push(`Прогнозируемая маржинальность (${formatPercent(unitMargin)}) находится на приемлемом уровне.`);
-    if (sufficiency !== 'Достаточно данных') why.push('Объём исторических наблюдений ограничен, поэтому широкий запуск преждевременен.');
-    recommendations.push(`Начать с ограниченного пилота (${Math.min(120, Math.max(30, Math.round((input.stores || 100) * 0.4)))} торговых точек).`);
-    recommendations.push('Проверить скорость оборота, повторные покупки и отзывы за первые 30 дней.');
-    recommendations.push('Оценить фактическую маржу с учётом промо и списаний перед масштабированием.');
+    if (externalAnalogsCount > 0) {
+      why.push(`Во внешних источниках найдено ${externalAnalogsCount} похожих/трендовых товаров.`);
+    }
+    if (unitMargin !== null) {
+      why.push(`Плановая маржинальность (${formatPercent(unitMargin)}) позволяет протестировать экономику.`);
+    }
+    if (forecast.isPreliminaryEstimate) {
+      why.push('Прямых исторических аналогов недостаточно для уверенного тиражирования — нужен тест спроса.');
+    }
+    recommendations.push(
+      `Провести дегустацию и тестовую партию в ${Math.min(
+        100,
+        Math.max(20, Math.round((input.stores || 80) * 0.4))
+      )} торговых точках.`
+    );
+    recommendations.push('Оценить скорость оборота, повторные покупки и отзывы за 30 дней до масштабирования.');
   }
 
   return {
@@ -908,10 +1424,16 @@ function buildLaunchDecision(ctx: {
 
 export const DATA_DICTIONARY: DictionaryField[] = [
   {
-    field: 'product_name / sku_name',
-    description: 'Название товара / SKU',
+    field: 'product_name / ingredients',
+    description: 'Название товара и состав / ингредиенты',
     preLaunch: true,
-    note: 'Используется для поиска текстовых аналогов.',
+    note: 'Используется для поиска прямых, косвенных и трендовых аналогов.',
+  },
+  {
+    field: 'weight / package_unit (г, мл, шт, кг, л)',
+    description: 'Вес / объём упаковки и единица измерения',
+    preLaunch: true,
+    note: 'Определяет пересчёт стоимости на 100 г / 1 кг, 100 мл / 1 л или 1 шт.',
   },
   {
     field: 'category / product_group / way',
@@ -923,7 +1445,7 @@ export const DATA_DICTIONARY: DictionaryField[] = [
     field: 'price / cost_price',
     description: 'Плановая розничная цена и себестоимость единицы товара',
     preLaunch: true,
-    note: 'Определяет ценовой сегмент и юнит-маржинальность.',
+    note: 'Определяет ценовую позицию и юнит-маржинальность.',
   },
   {
     field: 'season / establishment_dt',
@@ -933,26 +1455,20 @@ export const DATA_DICTIONARY: DictionaryField[] = [
   },
   {
     field: 'revenue_30 / revenue_60 / revenue_90',
-    description: 'Накопленная выручка за окна 30, 60 и 90 дней',
+    description: 'Накопленная выручка за окна 30, 60 и 90 дней (внутренняя БД)',
     preLaunch: false,
-    note: 'Пост-фактум метрика; запрещена как вход пре-лонч прогноза (исключение утечки).',
-  },
-  {
-    field: 'quantity_30 / quantity_60 / quantity_90',
-    description: 'Количество проданных единиц за 30, 60 и 90 дней',
-    preLaunch: false,
-    note: 'Используется для оценки спроса и прокси-прироста 61–90 дн.',
+    note: 'Пост-фактум метрика; запрещена как вход пре-лонч прогноза.',
   },
   {
     field: 'margin_amt_90 / margin_rate_90',
     description: 'Валовая прибыль и относительная маржинальность (%)',
     preLaunch: false,
-    note: 'Ключевая коммерческая метрика эффективности.',
+    note: 'Ключевая фактическая метрика коммерческой эффективности.',
   },
   {
-    field: 'store_cnt_90 / rating_avg_90 / review_cnt_90',
-    description: 'Количество торговых точек, средний рейтинг и число отзывов',
-    preLaunch: false,
-    note: 'Используется при анализе рисков и поиске аналогов.',
+    field: 'external_source (dataOrigin = external)',
+    description: 'Данные внешних каталогов, сайтов производителей и открытых API',
+    preLaunch: true,
+    note: 'Хранятся и отображаются отдельно от фактических внутренних продаж.',
   },
 ];

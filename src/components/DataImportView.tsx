@@ -1,17 +1,27 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
   Database,
   Download,
+  ExternalLink,
   FileSpreadsheet,
   GitMerge,
+  Globe,
   Link2,
-  RotateCcw,
+  Plus,
+  RefreshCw,
   Trash2,
   Upload,
 } from 'lucide-react';
-import { formatInt } from '../lib/analyticsEngine';
+import { formatInt, formatRubles } from '../lib/analyticsEngine';
+import {
+  EXTERNAL_SOURCE_PRESETS,
+  fetchServerCapabilities,
+  syncExternalSourceRecords,
+  testExternalSourceConnection,
+  type ServerCapabilities,
+} from '../lib/externalSources';
 import {
   SCHEMA_FIELD_META,
   computeSheetAudit,
@@ -19,23 +29,26 @@ import {
   fetchGoogleSheetEntry,
   normalizeSheetToRecords,
   parseMultipleSpreadsheetFiles,
-  type CanonicalColumnKey,
   type ColumnMapping,
   type ParsedWorkbookEntry,
 } from '../lib/tableParser';
+import { computeUnitPrices } from '../lib/units';
 import type {
   DatabaseVersionRecord,
   DatasetFunnelStats,
+  ExternalSourceConfig,
+  ExternalSourceType,
   InferredColumnType,
   SaveMode,
   SkuRecord,
 } from '../types/launch';
 
 interface DataImportViewProps {
-  activeVersion: DatabaseVersionRecord;
+  activeVersion: DatabaseVersionRecord | null;
   versions: DatabaseVersionRecord[];
   comparisonLabel: string | null;
   comparisonCount: number | null;
+  externalSources: ExternalSourceConfig[];
   onCommitDataset: (params: {
     saveMode: SaveMode;
     label: string;
@@ -44,7 +57,9 @@ interface DataImportViewProps {
     incomingFunnel: DatasetFunnelStats;
   }) => string;
   onSwitchVersion: (versionId: string) => void;
-  onResetToBuiltin: () => void;
+  onClearAllInternalData: () => void;
+  onUpsertExternalSource: (source: ExternalSourceConfig) => void;
+  onRemoveExternalSource: (sourceId: string) => void;
 }
 
 const TYPE_LABELS: Record<InferredColumnType, string> = {
@@ -55,14 +70,25 @@ const TYPE_LABELS: Record<InferredColumnType, string> = {
   empty: 'Пусто',
 };
 
+const EXT_TYPE_LABELS: Record<ExternalSourceType, string> = {
+  openfoodfacts: 'Open Food Facts API',
+  html_catalog: 'Страница магазина / производителя (HTML JSON-LD)',
+  json_feed: 'Открытый JSON API / каталог',
+  csv_feed: 'Внешний CSV / прайс-лист',
+  search_api: 'Веб-поиск (Google Custom Search API)',
+};
+
 export function DataImportView({
   activeVersion,
   versions,
   comparisonLabel,
   comparisonCount,
+  externalSources,
   onCommitDataset,
   onSwitchVersion,
-  onResetToBuiltin,
+  onClearAllInternalData,
+  onUpsertExternalSource,
+  onRemoveExternalSource,
 }: DataImportViewProps) {
   const [gsheetUrl, setGsheetUrl] = useState('');
   const [loading, setLoading] = useState(false);
@@ -73,6 +99,21 @@ export function DataImportView({
   const [activeEntryId, setActiveEntryId] = useState<string | null>(null);
   const [mapping, setMapping] = useState<ColumnMapping>({});
   const [confirmedLowConfidence, setConfirmedLowConfidence] = useState(false);
+
+  // External source builder state
+  const [capabilities, setCapabilities] = useState<ServerCapabilities | null>(null);
+  const [extName, setExtName] = useState('');
+  const [extType, setExtType] = useState<ExternalSourceType>('openfoodfacts');
+  const [extUrl, setExtUrl] = useState('https://world.openfoodfacts.org');
+  const [extQuery, setExtQuery] = useState('');
+  const [busySourceId, setBusySourceId] = useState<string | null>(null);
+  const [extNotice, setExtNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    void fetchServerCapabilities().then((caps) => {
+      if (caps) setCapabilities(caps);
+    });
+  }, []);
 
   const activeEntry = useMemo(
     () => entries.find((e) => e.id === activeEntryId) || entries[0] || null,
@@ -113,7 +154,7 @@ export function DataImportView({
       setActiveEntryId(first.id);
       setMapping(first.sheets[0].detectedMapping);
       setStatusMsg(
-        `Считано файлов: ${parsedEntries.length}. Проверьте структуру, типы столбцов и сопоставление перед сохранением.`
+        `Считано файлов: ${parsedEntries.length}. Проверьте структуру, единицы измерения и сопоставление перед сохранением.`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не удалось прочитать выбранные файлы.');
@@ -191,7 +232,7 @@ export function DataImportView({
       const sheet = entry.sheets.find((s) => s.sheetName === entry.selectedSheetName) || entry.sheets[0];
       if (!sheet) continue;
       const effectiveMap = entry.id === activeEntry?.id ? mapping : sheet.detectedMapping;
-      const { records, funnel } = normalizeSheetToRecords(sheet.rows, effectiveMap);
+      const { records, funnel } = normalizeSheetToRecords(sheet.rows, effectiveMap, entry.fileName);
       allRows.push(...records);
       combinedFunnel.totalUploaded += funnel.totalUploaded;
       combinedFunnel.startedSales += funnel.startedSales;
@@ -217,21 +258,127 @@ export function DataImportView({
     setStatusMsg(msg);
   };
 
+  const handleAddExternalSource = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!extName.trim()) return;
+    if (extType !== 'search_api' && !extUrl.trim()) {
+      setExtNotice('Укажите URL или API-адрес внешнего источника.');
+      return;
+    }
+
+    const newSource: ExternalSourceConfig = {
+      id: `ext-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: extName.trim(),
+      type: extType,
+      url: extUrl.trim(),
+      query: extQuery.trim(),
+      enabled: true,
+      status: 'idle',
+      statusMessage: 'Соединение ещё не проверялось. Нажмите «Проверить» или «Обновить».',
+      lastUpdatedAt: null,
+      recordsCount: 0,
+      records: [],
+    };
+    onUpsertExternalSource(newSource);
+    setExtName('');
+    setExtNotice(`Источник «${newSource.name}» добавлен. Запустите проверку соединения или загрузку данных.`);
+  };
+
+  const handleAddPresetAndConnect = async (preset: (typeof EXTERNAL_SOURCE_PRESETS)[number]) => {
+    const newSource: ExternalSourceConfig = {
+      id: `ext-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: preset.name,
+      type: preset.type,
+      url: preset.url,
+      query: preset.query,
+      enabled: true,
+      status: 'idle',
+      statusMessage: 'Добавлен. Выполняется подключение...',
+      lastUpdatedAt: null,
+      recordsCount: 0,
+      records: [],
+    };
+    onUpsertExternalSource(newSource);
+    if (preset.url) {
+      setBusySourceId(newSource.id);
+      const syncRes = await syncExternalSourceRecords(newSource);
+      onUpsertExternalSource({
+        ...newSource,
+        status: syncRes.ok ? 'connected' : 'error',
+        statusMessage: syncRes.message,
+        lastUpdatedAt: syncRes.fetchedAt,
+        recordsCount: syncRes.items.length,
+        records: syncRes.items,
+      });
+      setBusySourceId(null);
+    }
+  };
+
+  const handleTestSource = async (src: ExternalSourceConfig) => {
+    setBusySourceId(src.id);
+    setExtNotice(null);
+    try {
+      const result = await testExternalSourceConnection(src);
+      onUpsertExternalSource({
+        ...src,
+        status: result.ok ? 'connected' : 'error',
+        statusMessage: result.message,
+      });
+    } catch (err) {
+      onUpsertExternalSource({
+        ...src,
+        status: 'error',
+        statusMessage: err instanceof Error ? err.message : 'Ошибка проверки соединения',
+      });
+    } finally {
+      setBusySourceId(null);
+    }
+  };
+
+  const handleSyncSource = async (src: ExternalSourceConfig) => {
+    setBusySourceId(src.id);
+    setExtNotice(null);
+    try {
+      const result = await syncExternalSourceRecords(src);
+      onUpsertExternalSource({
+        ...src,
+        status: result.ok ? 'connected' : 'error',
+        statusMessage: result.message,
+        lastUpdatedAt: result.fetchedAt,
+        recordsCount: result.items.length,
+        records: result.items,
+      });
+    } catch (err) {
+      onUpsertExternalSource({
+        ...src,
+        status: 'error',
+        statusMessage: err instanceof Error ? err.message : 'Ошибка получения данных из внешнего источника',
+      });
+    } finally {
+      setBusySourceId(null);
+    }
+  };
+
   return (
     <div className="space-y-5">
+      {/* Active Internal Database Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 border border-gray-200 bg-white px-5 py-4">
         <div className="flex items-start gap-3">
           <Database className="mt-0.5 h-5 w-5 shrink-0 text-[#14533D]" />
           <div>
             <div className="text-xs font-medium text-gray-500">
-              Активная версия базы: v{activeVersion.versionNumber}
+              {activeVersion
+                ? `Активная внутренняя база: v${activeVersion.versionNumber}`
+                : 'Внутренняя база данных не подключена'}
             </div>
             <div className="mt-0.5 flex flex-wrap items-center gap-2 text-sm font-semibold text-gray-900">
-              <span>{activeVersion.label}</span>
-              <span className="font-mono text-xs font-normal text-gray-500 tabular-nums">
-                · {formatInt(activeVersion.rows.length)} SKU · {activeVersion.categoriesCount} категорий ·{' '}
-                {new Date(activeVersion.createdAt).toLocaleString('ru-RU')}
-              </span>
+              <span>{activeVersion ? activeVersion.label : 'Нет загруженных таблиц (демо-данные удалены)'}</span>
+              {activeVersion && (
+                <span className="font-mono text-xs font-normal text-gray-500 tabular-nums">
+                  · {formatInt(activeVersion.rows.length)} SKU · {activeVersion.categoriesCount} категорий ·{' '}
+                  {new Date(activeVersion.createdAt).toLocaleString('ru-RU')}
+                </span>
+              )}
             </div>
             {comparisonLabel && comparisonCount !== null && (
               <div className="mt-1 font-mono text-[11px] text-[#14533D]">
@@ -249,22 +396,23 @@ export function DataImportView({
             <Download className="h-3.5 w-3.5" />
             Шаблон истории (.xlsx)
           </button>
-          {!activeVersion.isBuiltin && (
+          {versions.length > 0 && (
             <button
               type="button"
               onClick={() => {
-                onResetToBuiltin();
-                setStatusMsg('Активирована исходная база novelty_launch_2026.xlsx.');
+                onClearAllInternalData();
+                setStatusMsg('Внутренняя база очищена.');
               }}
-              className="inline-flex items-center gap-1.5 rounded border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+              className="inline-flex items-center gap-1.5 rounded border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-800 hover:bg-red-100"
             >
-              <RotateCcw className="h-3.5 w-3.5" />
-              Вернуть novelty_launch_2026
+              <Trash2 className="h-3.5 w-3.5" />
+              Очистить внутреннюю БД
             </button>
           )}
         </div>
       </div>
 
+      {/* Upload Excel/CSV & Google Sheets */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         <div className="border border-gray-200 bg-white p-5">
           <div className="flex items-center gap-2 text-base font-semibold text-gray-900">
@@ -272,8 +420,7 @@ export function DataImportView({
             Загрузка Excel (.xlsx, .xls) и CSV
           </div>
           <p className="mt-1 text-xs text-gray-500">
-            Загружайте один или несколько файлов одновременно. Парсер автоматически определит листы, строку заголовка,
-            типы данных и синонимы столбцов.
+            Автоопределение структуры, листов, типов, весов и единиц измерения (г, мл, шт, кг, л).
           </p>
 
           <label
@@ -285,7 +432,7 @@ export function DataImportView({
             onDrop={(e) => {
               e.preventDefault();
               setIsDragOver(false);
-              handleFilesSelected(e.dataTransfer.files);
+              void handleFilesSelected(e.dataTransfer.files);
             }}
             className={`mt-4 flex cursor-pointer flex-col items-center justify-center rounded border border-dashed px-4 py-8 text-center transition-colors ${
               isDragOver
@@ -306,7 +453,7 @@ export function DataImportView({
               accept=".xlsx,.xls,.csv,.tsv"
               className="hidden"
               onChange={(e) => {
-                handleFilesSelected(e.target.files);
+                void handleFilesSelected(e.target.files);
                 e.target.value = '';
               }}
             />
@@ -361,11 +508,12 @@ export function DataImportView({
         </div>
       )}
 
+      {/* Mapping & Audit Staging */}
       {entries.length > 0 && activeEntry && activeSheet && liveAudit && (
         <div className="space-y-5 border border-gray-200 bg-white p-5">
           <div className="border-b border-gray-200 pb-4">
             <h2 className="text-base font-semibold text-gray-900">
-              Этап 4–5. Проверка качества таблицы, сопоставление и сохранение ({entries.length} файл.)
+              Проверка качества таблицы, сопоставление и сохранение ({entries.length} файл.)
             </h2>
             <p className="mt-0.5 text-xs text-gray-500">
               Файл: <span className="font-semibold text-gray-800">{activeEntry.fileName}</span> · Листов:{' '}
@@ -373,7 +521,6 @@ export function DataImportView({
             </p>
           </div>
 
-          {/* File & Sheet Selector */}
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
             {entries.map((ent) => {
               const selected = ent.id === activeEntry.id;
@@ -430,7 +577,6 @@ export function DataImportView({
             })}
           </div>
 
-          {/* Pre-save Audit Metrics */}
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
             <div className="border border-gray-200 bg-[#FAF8F3]/70 p-3">
               <div className="text-[11px] text-gray-500">Строк / столбцов</div>
@@ -470,17 +616,10 @@ export function DataImportView({
             </div>
           </div>
 
-          {liveAudit.unrecognizedFields.length > 0 && (
-            <div className="text-xs text-gray-600">
-              <span className="font-semibold text-gray-800">Нераспознанные столбцы:</span>{' '}
-              {liveAudit.unrecognizedFields.join(', ')}
-            </div>
-          )}
-
           {liveAudit.lowConfidenceFields.length > 0 && (
             <div className="border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950">
               <div className="font-semibold">
-                Низкая уверенность автоматического сопоставления ({liveAudit.lowConfidenceFields.length}):
+                Низкая уверенность сопоставления ({liveAudit.lowConfidenceFields.length}):
               </div>
               <ul className="mt-1 list-disc pl-5">
                 {liveAudit.lowConfidenceFields.map((item) => (
@@ -501,29 +640,15 @@ export function DataImportView({
             </div>
           )}
 
-          {/* Mapping table */}
           <div className="border-t border-gray-200 pt-4">
             <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-600">
-              Таблица сопоставления исходных и внутренних полей
+              Сопоставление столбцов
             </h3>
             <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
               {SCHEMA_FIELD_META.map((field) => (
                 <div key={field.key} className="border border-gray-200 bg-[#FAF8F3]/40 p-2">
                   <div className="flex items-center justify-between gap-1 text-[11px] font-semibold text-gray-700">
                     <span className="truncate">{field.label}</span>
-                    {activeSheet.confidence[field.key] && (
-                      <span
-                        className={`font-mono text-[10px] ${
-                          activeSheet.confidence[field.key] === 'high'
-                            ? 'text-emerald-700'
-                            : activeSheet.confidence[field.key] === 'medium'
-                            ? 'text-amber-700'
-                            : 'text-red-700'
-                        }`}
-                      >
-                        {activeSheet.confidence[field.key]}
-                      </span>
-                    )}
                   </div>
                   <select
                     value={mapping[field.key] || ''}
@@ -547,10 +672,9 @@ export function DataImportView({
             </div>
           </div>
 
-          {/* Schema types & data preview */}
           <div className="overflow-x-auto border-t border-gray-200 pt-4">
             <div className="mb-2 text-xs font-semibold text-gray-700">
-              Предварительный просмотр данных и типов столбцов (первые 6 строк)
+              Предварительный просмотр данных (первые 6 строк)
             </div>
             <table className="w-full border-collapse text-left text-xs">
               <thead>
@@ -579,10 +703,9 @@ export function DataImportView({
             </table>
           </div>
 
-          {/* 4 Save Modes */}
           <div className="border-t border-gray-200 pt-4">
             <div className="mb-2 text-xs font-semibold text-gray-800">
-              Этап 5. Выберите режим сохранения в единую базу данных ВКУСЛАБ:
+              Выберите режим сохранения в единую базу данных ВкусЛаб:
             </div>
             <div className="flex flex-wrap gap-2.5">
               <button
@@ -619,62 +742,315 @@ export function DataImportView({
         </div>
       )}
 
-      {/* Database Version History */}
+      {/* EXTERNAL DATA SOURCES SECTION */}
+      <div className="border border-emerald-900/20 bg-white p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-gray-200 pb-4">
+          <div>
+            <div className="flex items-center gap-2 text-base font-semibold text-gray-900">
+              <Globe className="h-4 w-4 text-[#14533D]" />
+              Внешние источники данных (реальные открытые базы, каталоги и API)
+            </div>
+            <p className="mt-1 text-xs text-gray-600">
+              Подключение к открытым продуктовым базам, страницам производителей/магазинов (JSON-LD) и внешним API.
+              Если источник недоступен, отображается реальная ошибка — выдуманные записи не подставляются.
+            </p>
+          </div>
+          {capabilities && (
+            <div className="font-mono text-[11px] text-gray-600">
+              Веб-поиск Google API:{' '}
+              <span className={capabilities.googleCustomSearchConfigured ? 'text-emerald-700 font-semibold' : 'text-amber-700'}>
+                {capabilities.googleCustomSearchConfigured ? 'настроен на сервере' : 'ключи не заданы'}
+              </span>
+            </div>
+          )}
+        </div>
+
+        {/* Quick presets */}
+        <div className="mt-4 flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => void handleAddPresetAndConnect(EXTERNAL_SOURCE_PRESETS[0])}
+            className="inline-flex items-center gap-1.5 rounded bg-[#14533D] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#104231]"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            Подключить Open Food Facts (без ключа)
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setExtName('Каталог магазина / производителя');
+              setExtType('html_catalog');
+              setExtUrl('');
+              setExtQuery('');
+            }}
+            className="inline-flex items-center gap-1.5 rounded border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium text-gray-800 hover:bg-[#FAF8F3]"
+          >
+            + Сайт магазина / производителя
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setExtName('Внешний JSON/CSV прайс');
+              setExtType('json_feed');
+              setExtUrl('');
+              setExtQuery('');
+            }}
+            className="inline-flex items-center gap-1.5 rounded border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium text-gray-800 hover:bg-[#FAF8F3]"
+          >
+            + JSON / CSV фид
+          </button>
+        </div>
+
+        {/* Manual external source form */}
+        <form
+          onSubmit={handleAddExternalSource}
+          className="mt-4 grid grid-cols-1 gap-2.5 border border-gray-200 bg-[#FAF8F3]/60 p-3.5 sm:grid-cols-2 lg:grid-cols-[1.2fr_1.1fr_1.4fr_1fr_auto]"
+        >
+          <input
+            type="text"
+            required
+            value={extName}
+            onChange={(e) => setExtName(e.target.value)}
+            placeholder="Название источника"
+            className="rounded border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-gray-900"
+          />
+          <select
+            value={extType}
+            onChange={(e) => setExtType(e.target.value as ExternalSourceType)}
+            className="rounded border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-gray-900"
+          >
+            {(Object.keys(EXT_TYPE_LABELS) as ExternalSourceType[]).map((t) => (
+              <option key={t} value={t}>
+                {EXT_TYPE_LABELS[t]}
+              </option>
+            ))}
+          </select>
+          <input
+            type="url"
+            required={extType !== 'search_api'}
+            value={extUrl}
+            onChange={(e) => setExtUrl(e.target.value)}
+            placeholder="https://... (адрес каталога или API)"
+            className="rounded border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-gray-900"
+          />
+          <input
+            type="text"
+            value={extQuery}
+            onChange={(e) => setExtQuery(e.target.value)}
+            placeholder="Поисковый запрос (напр. колбаса)"
+            className="rounded border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-gray-900"
+          />
+          <button
+            type="submit"
+            className="rounded border border-[#14533D] bg-[#ECFDF5] px-3 py-1.5 text-xs font-semibold text-[#14533D] hover:bg-emerald-100"
+          >
+            Добавить источник
+          </button>
+        </form>
+
+        {extNotice && (
+          <div className="mt-3 border border-emerald-200 bg-[#ECFDF5] px-3 py-2 text-xs text-[#14533D]">
+            {extNotice}
+          </div>
+        )}
+
+        {/* Connected external sources list */}
+        <div className="mt-4 space-y-3">
+          {externalSources.length === 0 ? (
+            <div className="border border-dashed border-gray-300 bg-[#FAF8F3] p-6 text-center text-xs text-gray-500">
+              Внешние источники пока не подключены. Нажмите «Подключить Open Food Facts» или добавьте адрес открытого
+              каталога выше.
+            </div>
+          ) : (
+            externalSources.map((src) => {
+              const isBusy = busySourceId === src.id;
+              return (
+                <div key={src.id} className="border border-gray-200 bg-[#FAF8F3]/40 p-4 text-xs">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-semibold text-gray-900">{src.name}</span>
+                        <span
+                          className={`rounded px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                            src.status === 'connected'
+                              ? 'bg-[#ECFDF5] text-[#14533D]'
+                              : src.status === 'error'
+                              ? 'bg-red-100 text-red-800'
+                              : 'bg-gray-200 text-gray-700'
+                          }`}
+                        >
+                          {src.status === 'connected'
+                            ? 'Подключён'
+                            : src.status === 'error'
+                            ? 'Ошибка соединения'
+                            : 'Не проверен'}
+                        </span>
+                        <span className="text-[11px] text-gray-500">{EXT_TYPE_LABELS[src.type]}</span>
+                      </div>
+                      <div className="mt-1 truncate font-mono text-[11px] text-gray-600">
+                        Адрес: {src.url || 'Серверный API'} {src.query ? `· Запрос: «${src.query}»` : ''}
+                      </div>
+                      <div className="mt-1 flex flex-wrap gap-3 text-[11px] text-gray-600">
+                        <span>
+                          Обновлено:{' '}
+                          {src.lastUpdatedAt ? new Date(src.lastUpdatedAt).toLocaleString('ru-RU') : 'ещё не загружалось'}
+                        </span>
+                        <span className="font-mono font-semibold text-gray-900">
+                          Записей получено: {formatInt(src.recordsCount)}
+                        </span>
+                      </div>
+                      <div
+                        className={`mt-1.5 text-[11px] ${
+                          src.status === 'error' ? 'font-medium text-red-700' : 'text-gray-700'
+                        }`}
+                      >
+                        {src.statusMessage}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-gray-700">
+                        <input
+                          type="checkbox"
+                          checked={src.enabled}
+                          onChange={(e) =>
+                            onUpsertExternalSource({ ...src, enabled: e.target.checked })
+                          }
+                          className="accent-[#14533D]"
+                        />
+                        В анализе
+                      </label>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleTestSource(src)}
+                        className="rounded border border-gray-300 bg-white px-2.5 py-1 text-[11px] font-medium text-gray-800 hover:bg-gray-50 disabled:opacity-50"
+                      >
+                        {isBusy ? '...' : 'Проверить соединение'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleSyncSource(src)}
+                        className="inline-flex items-center gap-1 rounded bg-[#14533D] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#104231] disabled:opacity-50"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${isBusy ? 'animate-spin' : ''}`} />
+                        Обновить данные
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onRemoveExternalSource(src.id)}
+                        className="rounded border border-gray-200 bg-white p-1 text-gray-400 hover:text-red-700"
+                        aria-label="Удалить источник"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {src.records.length > 0 && (
+                    <div className="mt-3 overflow-x-auto border-t border-gray-200 pt-2.5">
+                      <div className="mb-1.5 text-[11px] font-semibold text-gray-600">
+                        Примеры полученных товаров (первые 4 из {src.records.length}):
+                      </div>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        {src.records.slice(0, 4).map((item) => {
+                          const unit = computeUnitPrices(item.price, item.packageSize, item.packageUnit);
+                          return (
+                            <div key={item.id} className="border border-gray-200 bg-white p-2 text-[11px]">
+                              <div className="flex items-start justify-between gap-2">
+                                <span className="font-semibold text-gray-900">{item.name}</span>
+                                {item.sourceUrl && (
+                                  <a
+                                    href={item.sourceUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="shrink-0 text-[#14533D] hover:underline"
+                                    title="Открыть источник"
+                                  >
+                                    <ExternalLink className="h-3 w-3" />
+                                  </a>
+                                )}
+                              </div>
+                              <div className="mt-0.5 text-gray-500">
+                                {item.category} · Фасовка: {unit.packageDisplay}
+                                {item.price !== null ? ` · Цена: ${formatRubles(item.price)}` : ''}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      </div>
+
+      {/* Internal Database Version History */}
       <div className="border border-gray-200 bg-white p-5">
         <h3 className="text-sm font-semibold text-gray-900">
-          История версий базы данных ({versions.length})
+          История версий внутренней базы данных ({versions.length})
         </h3>
         <p className="mt-0.5 text-xs text-gray-500">
-          Все загрузки сохраняются локально в браузере (IndexedDB). Можно мгновенно переключиться между версиями.
+          Загруженные вами таблицы сохраняются в браузере (IndexedDB). Предыдущие версии не теряются при обновлении.
         </p>
-        <div className="mt-3 overflow-x-auto">
-          <table className="w-full border-collapse text-left text-xs">
-            <thead>
-              <tr className="border-b border-gray-200 text-[11px] font-medium text-gray-500">
-                <th className="py-2 pr-3">Версия</th>
-                <th className="py-2 px-2">Источник / файлы</th>
-                <th className="py-2 px-2">Режим</th>
-                <th className="py-2 px-2 text-right">SKU / Кат.</th>
-                <th className="py-2 px-2 text-right">Дата загрузки</th>
-                <th className="py-2 pl-2 text-right">Статус</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-200">
-              {versions.map((v) => {
-                const isActive = v.id === activeVersion.id;
-                return (
-                  <tr key={v.id} className={isActive ? 'bg-emerald-50/50' : ''}>
-                    <td className="py-2.5 pr-3 font-mono font-semibold text-gray-900">v{v.versionNumber}</td>
-                    <td className="py-2.5 px-2">
-                      <div className="font-medium text-gray-900">{v.label}</div>
-                      <div className="text-[11px] text-gray-500">{v.fileNames.join(', ')}</div>
-                    </td>
-                    <td className="py-2.5 px-2 font-mono text-[11px] text-gray-600">{v.saveMode}</td>
-                    <td className="py-2.5 px-2 text-right font-mono text-gray-800 tabular-nums">
-                      {formatInt(v.processedRowsCount)} / {formatInt(v.categoriesCount)}
-                    </td>
-                    <td className="py-2.5 px-2 text-right font-mono text-[11px] text-gray-500 tabular-nums">
-                      {new Date(v.createdAt).toLocaleString('ru-RU')}
-                    </td>
-                    <td className="py-2.5 pl-2 text-right">
-                      {isActive ? (
-                        <span className="font-mono text-[11px] font-semibold text-[#14533D]">Активна</span>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => onSwitchVersion(v.id)}
-                          className="rounded border border-gray-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-gray-700 hover:bg-[#FAF8F3]"
-                        >
-                          Активировать
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+        {versions.length === 0 ? (
+          <div className="mt-3 border border-dashed border-gray-200 bg-[#FAF8F3] p-4 text-center text-xs text-gray-500">
+            Сохранённых версий пока нет.
+          </div>
+        ) : (
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-gray-200 text-[11px] font-medium text-gray-500">
+                  <th className="py-2 pr-3">Версия</th>
+                  <th className="py-2 px-2">Источник / файлы</th>
+                  <th className="py-2 px-2">Режим</th>
+                  <th className="py-2 px-2 text-right">SKU / Кат.</th>
+                  <th className="py-2 px-2 text-right">Дата загрузки</th>
+                  <th className="py-2 pl-2 text-right">Статус</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-200">
+                {versions.map((v) => {
+                  const isActive = v.id === activeVersion?.id;
+                  return (
+                    <tr key={v.id} className={isActive ? 'bg-emerald-50/50' : ''}>
+                      <td className="py-2.5 pr-3 font-mono font-semibold text-gray-900">v{v.versionNumber}</td>
+                      <td className="py-2.5 px-2">
+                        <div className="font-medium text-gray-900">{v.label}</div>
+                        <div className="text-[11px] text-gray-500">{v.fileNames.join(', ')}</div>
+                      </td>
+                      <td className="py-2.5 px-2 font-mono text-[11px] text-gray-600">{v.saveMode}</td>
+                      <td className="py-2.5 px-2 text-right font-mono text-gray-800 tabular-nums">
+                        {formatInt(v.processedRowsCount)} / {formatInt(v.categoriesCount)}
+                      </td>
+                      <td className="py-2.5 px-2 text-right font-mono text-[11px] text-gray-500 tabular-nums">
+                        {new Date(v.createdAt).toLocaleString('ru-RU')}
+                      </td>
+                      <td className="py-2.5 pl-2 text-right">
+                        {isActive ? (
+                          <span className="font-mono text-[11px] font-semibold text-[#14533D]">Активна</span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => onSwitchVersion(v.id)}
+                            className="rounded border border-gray-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-gray-700 hover:bg-[#FAF8F3]"
+                          >
+                            Активировать
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
     </div>
   );

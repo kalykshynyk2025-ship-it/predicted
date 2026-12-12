@@ -181,6 +181,20 @@ export function AnalyticsDashboardView({
   const maxDynMed = Math.max(...dynamicsData.map((d) => d.med), 1);
   const maxSeasonRev = Math.max(...seasonStats.map((s) => s.medRevenue), 1);
 
+  if (rows.length === 0) {
+    return (
+      <div className="border border-dashed border-gray-300 bg-white p-10 text-center">
+        <div className="text-base font-semibold text-gray-900">
+          Недостаточно данных для достоверной оценки
+        </div>
+        <p className="mx-auto mt-1.5 max-w-md text-xs text-gray-600">
+          Во внутренней базе данных отсутствуют загруженные продажи. Загрузите Excel или CSV таблицу в разделе «База
+          данных», чтобы графики построились на реальных показателях.
+        </p>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-5">
       <div className="border border-gray-200 bg-white p-4">

@@ -101,7 +101,9 @@ export function CategoriesView({ rows, sourceLabel, onAnalyzeCategory }: Categor
 
         {categories.length === 0 ? (
           <div className="py-10 text-center text-xs text-gray-500">
-            В загруженной базе нет категорий по выбранному фильтру.
+            {rows.length === 0
+              ? 'Недостаточно данных для достоверной оценки — загрузите таблицу в разделе «База данных».'
+              : 'В загруженной базе нет категорий по выбранному фильтру.'}
           </div>
         ) : (
           <div className="mt-4 grid grid-cols-1 gap-5 lg:grid-cols-[1.15fr_1fr]">

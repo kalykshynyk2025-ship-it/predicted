@@ -1,5 +1,6 @@
 import { AlertCircle, ArrowUpRight, CheckCircle2, X } from 'lucide-react';
 import { formatDec1, formatInt, formatMoney, formatPercent, formatRubles } from '../lib/analyticsEngine';
+import { computeUnitPrices } from '../lib/units';
 import type { SkuRecord } from '../types/launch';
 
 interface SkuDetailModalProps {
@@ -13,6 +14,7 @@ export function SkuDetailModal({ sku, onClose, onUseAsTemplate }: SkuDetailModal
 
   const delta61_90 = sku.revenue - sku.r60;
   const maxRev = Math.max(sku.revenue, sku.r60, sku.r30, 1);
+  const unitInfo = computeUnitPrices(sku.price, sku.packageSize, sku.packageUnit);
 
   const windows = [
     { label: '0–30 дней', value: sku.r30, qty: sku.q30 },
@@ -35,17 +37,17 @@ export function SkuDetailModal({ sku, onClose, onUseAsTemplate }: SkuDetailModal
         <div className="flex items-start justify-between gap-4 border-b border-gray-200 pb-4">
           <div>
             <div className="font-mono text-xs text-gray-500 tabular-nums">
-              SKU {sku.id} · {sku.date} · Сезон: {sku.season}
+              SKU {sku.id} · {sku.date} · Сезон: {sku.season} · Источник: {sku.sourceName || 'Загруженная таблица'}
             </div>
             <h3 id="sku-modal-title" className="mt-1 text-lg font-bold text-gray-900">
               {sku.name}
             </h3>
             <p className="mt-1 text-xs text-gray-600">
-              {sku.category} / {sku.group} / {sku.way}
+              {sku.category} / {sku.group} / {sku.way} · Фасовка: {unitInfo.packageDisplay}
             </p>
-            {sku.description && (
+            {(sku.ingredients || sku.description) && (
               <p className="mt-2 rounded bg-[#FAF8F3] px-2.5 py-1.5 text-xs text-gray-700">
-                {sku.description}
+                {sku.ingredients ? `Состав: ${sku.ingredients}` : sku.description}
               </p>
             )}
           </div>
@@ -81,23 +83,26 @@ export function SkuDetailModal({ sku, onClose, onUseAsTemplate }: SkuDetailModal
           </div>
 
           <div className="border border-gray-200 bg-[#FAF8F3] p-3">
-            <div className="text-[11px] text-gray-500">Цена и охват</div>
+            <div className="text-[11px] text-gray-500">Цена и единица</div>
             <div className="mt-1 font-mono text-base font-bold text-gray-900 tabular-nums">
               {formatRubles(sku.price)}
             </div>
-            <div className="mt-0.5 font-mono text-[11px] text-gray-600 tabular-nums">
-              {formatInt(sku.stores)} тт
-              {sku.costPrice !== null ? ` · себ. ${formatRubles(sku.costPrice)}` : ''}
+            <div className="mt-0.5 font-mono text-[11px] text-[#14533D] tabular-nums">
+              {unitInfo.per100Price !== null
+                ? `${formatRubles(unitInfo.per100Price)} ${unitInfo.per100Label}`
+                : unitInfo.perBasePrice !== null
+                ? `${formatRubles(unitInfo.perBasePrice)} ${unitInfo.perBaseLabel}`
+                : `${formatInt(sku.stores)} тт`}
             </div>
           </div>
 
           <div className="border border-gray-200 bg-[#FAF8F3] p-3">
-            <div className="text-[11px] text-gray-500">Рейтинг покупателей</div>
+            <div className="text-[11px] text-gray-500">Охват и рейтинг</div>
             <div className="mt-1 font-mono text-base font-bold text-gray-900 tabular-nums">
-              {sku.rating == null ? '—' : formatDec1(sku.rating)}
+              {formatInt(sku.stores)} тт
             </div>
             <div className="mt-0.5 font-mono text-[11px] text-gray-600 tabular-nums">
-              {formatInt(sku.ratings)} оц. · {formatInt(sku.reviews)} отз.
+              Рейт.: {sku.rating == null ? '—' : formatDec1(sku.rating)} · {formatInt(sku.reviews)} отз.
             </div>
           </div>
         </div>
@@ -140,7 +145,7 @@ export function SkuDetailModal({ sku, onClose, onUseAsTemplate }: SkuDetailModal
 
         <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-gray-200 pt-4">
           <span className="text-xs text-gray-500">
-            Данные из активной базы (дата: {sku.firstSaleDate || sku.date}).
+            Фактическая запись из активной БД ({sku.sourceName || 'Загруженная таблица'}).
           </span>
           <div className="flex items-center gap-2">
             {onUseAsTemplate && (

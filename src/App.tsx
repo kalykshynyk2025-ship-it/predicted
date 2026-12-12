@@ -37,11 +37,19 @@ import {
   commitDatasetToRepository,
   createInitialRepositoryState,
   getActiveVersion,
+  getAllExternalRecords,
   loadRepositoryState,
+  removeExternalSourceFromRepository,
+  saveExpertAssessmentToRepository,
   saveRepositoryState,
+  upsertExternalSourceInRepository,
 } from './lib/dataRepository';
+import { searchLiveExternalAnalogs } from './lib/externalSources';
+import { normalizeMeasureUnit } from './lib/units';
 import type {
   DatasetFunnelStats,
+  ExpertAssessmentRecord,
+  ExternalSourceConfig,
   LaunchAnalysisResult,
   LaunchInput,
   RepositoryState,
@@ -62,6 +70,13 @@ type ActiveTab =
   | 'history'
   | 'method';
 
+const EMPTY_FUNNEL: DatasetFunnelStats = {
+  totalUploaded: 0,
+  startedSales: 0,
+  matureClosed: 0,
+  positiveGrowth: 0,
+};
+
 function buildDefaultInputForRows(rows: SkuRecord[]): LaunchInput {
   const categories = getUniqueCategories(rows);
   const firstCat = categories[0] || '';
@@ -72,17 +87,20 @@ function buildDefaultInputForRows(rows: SkuRecord[]): LaunchInput {
   return {
     name: '',
     description: '',
+    ingredients: '',
     category: firstCat,
     customCategory: '',
     useCustomCategory: categories.length === 0,
     group: firstGroup,
     customGroup: '',
     way: ways[0] || '',
-    price: 165,
-    costPrice: 82,
+    packageSize: 0,
+    packageUnit: 'г',
+    price: 0,
+    costPrice: 0,
     season: 'лето',
-    plannedLaunchDate: '2026-07-01',
-    stores: 200,
+    plannedLaunchDate: new Date().toISOString().slice(0, 10),
+    stores: 0,
     geo: 'Москва и МО',
     targetAudience: '',
     competitiveAdvantages: '',
@@ -115,22 +133,26 @@ function readInitialUrlParams(): { tab: ActiveTab; partialInput: Partial<LaunchI
       seasonParam === 'зима' || seasonParam === 'весна' || seasonParam === 'лето' || seasonParam === 'осень'
         ? seasonParam
         : 'лето';
+    const parsedUnit = normalizeMeasureUnit(params.get('pkgUnit')) || 'г';
 
     return {
       tab,
       partialInput: {
         name: params.get('name') ?? '',
         description: params.get('desc') ?? '',
+        ingredients: params.get('ing') ?? '',
         category: params.get('cat') ?? '',
         group: params.get('grp') ?? '',
         way: params.get('way') ?? '',
         customCategory: params.get('customCat') ?? '',
         useCustomCategory: params.get('useCustom') === '1',
-        price: Number(params.get('price')) || 165,
-        costPrice: Number(params.get('cost')) || 82,
+        packageSize: Number(params.get('pkgSize')) || 0,
+        packageUnit: parsedUnit,
+        price: Number(params.get('price')) || 0,
+        costPrice: Number(params.get('cost')) || 0,
         season: validSeason,
-        plannedLaunchDate: params.get('launchDate') || '2026-07-01',
-        stores: Number(params.get('stores')) || 200,
+        plannedLaunchDate: params.get('launchDate') || new Date().toISOString().slice(0, 10),
+        stores: Number(params.get('stores')) || 0,
         geo: params.get('geo') ?? 'Москва и МО',
         targetAudience: params.get('ta') ?? '',
         competitiveAdvantages: params.get('adv') ?? '',
@@ -150,16 +172,37 @@ export default function App() {
   const [hydrated, setHydrated] = useState(false);
 
   const activeVersion = useMemo(() => getActiveVersion(repoState), [repoState]);
-  const activeRows = activeVersion.rows;
+  const activeRows = activeVersion?.rows || [];
+  const activeFunnel = activeVersion?.funnel || EMPTY_FUNNEL;
+  const activeSourceLabel = activeVersion?.label || 'Внутренняя база не загружена';
+  const externalRecords = useMemo(() => getAllExternalRecords(repoState), [repoState]);
+  const pastExpertAssessments = useMemo(
+    () =>
+      repoState.savedAnalyses
+        .map((s) => s.expertAssessment)
+        .filter((e): e is ExpertAssessmentRecord => Boolean(e)),
+    [repoState.savedAnalyses]
+  );
 
   const [input, setInput] = useState<LaunchInput>(() => ({
     ...buildDefaultInputForRows(activeRows),
     ...urlInit.partialInput,
   }));
 
+  const [useExternalInAnalysis, setUseExternalInAnalysis] = useState(true);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisResult, setAnalysisResult] = useState<LaunchAnalysisResult | null>(null);
+  const [currentAnalysisId, setCurrentAnalysisId] = useState<string | null>(null);
   const [selectedSku, setSelectedSku] = useState<SkuRecord | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
+
+  const currentSavedRecord = useMemo(
+    () =>
+      currentAnalysisId
+        ? repoState.savedAnalyses.find((a) => a.id === currentAnalysisId) || null
+        : null,
+    [currentAnalysisId, repoState.savedAnalyses]
+  );
 
   // Hydrate repository from IndexedDB on mount
   useEffect(() => {
@@ -168,17 +211,19 @@ export default function App() {
       if (!alive) return;
       setRepoState(loaded);
       const active = getActiveVersion(loaded);
-      const cats = getUniqueCategories(active.rows);
+      const rows = active?.rows || [];
+      const cats = getUniqueCategories(rows);
       setInput((prev) => {
         if (prev.useCustomCategory || (prev.category && cats.includes(prev.category))) {
           return prev;
         }
         const firstCat = cats[0] || '';
-        const groups = getUniqueGroups(active.rows, firstCat);
+        const groups = getUniqueGroups(rows, firstCat);
         const firstGrp = groups[0] || '';
-        const ways = getUniqueWays(active.rows, firstCat, firstGrp);
+        const ways = getUniqueWays(rows, firstCat, firstGrp);
         return {
           ...prev,
+          useCustomCategory: cats.length === 0 ? true : prev.useCustomCategory,
           category: firstCat,
           group: firstGrp,
           way: ways[0] || '',
@@ -198,11 +243,12 @@ export default function App() {
   }, [repoState, hydrated]);
 
   const activeValidation = useMemo(
-    () => computeChronologicalValidation(activeRows, activeVersion.isBuiltin),
-    [activeRows, activeVersion.isBuiltin]
+    () => computeChronologicalValidation(activeRows, Boolean(activeVersion?.isBuiltin)),
+    [activeRows, activeVersion?.isBuiltin]
   );
 
   const activeFormattedDate = useMemo(() => {
+    if (!activeVersion) return '';
     try {
       return new Date(activeVersion.createdAt).toLocaleString('ru-RU', {
         day: '2-digit',
@@ -214,7 +260,7 @@ export default function App() {
     } catch {
       return activeVersion.createdAt;
     }
-  }, [activeVersion.createdAt]);
+  }, [activeVersion]);
 
   const syncInputToRows = (rows: SkuRecord[]) => {
     const cats = getUniqueCategories(rows);
@@ -224,10 +270,20 @@ export default function App() {
     const ways = getUniqueWays(rows, firstCat, firstGrp);
 
     setInput((prev) => {
+      if (cats.length === 0) {
+        return {
+          ...prev,
+          useCustomCategory: true,
+          category: '',
+          group: '',
+          way: '',
+        };
+      }
       if (prev.useCustomCategory) return prev;
       if (prev.category && cats.includes(prev.category)) return prev;
       return {
         ...prev,
+        useCustomCategory: false,
         category: firstCat,
         group: firstGrp,
         way: ways[0] || '',
@@ -246,8 +302,9 @@ export default function App() {
     setRepoState(nextState);
     if (params.saveMode !== 'comparison') {
       const nextActive = getActiveVersion(nextState);
-      syncInputToRows(nextActive.rows);
+      syncInputToRows(nextActive?.rows || []);
       setAnalysisResult(null);
+      setCurrentAnalysisId(null);
     }
     return summary;
   };
@@ -261,32 +318,88 @@ export default function App() {
     }));
     syncInputToRows(target.rows);
     setAnalysisResult(null);
+    setCurrentAnalysisId(null);
   };
 
-  const handleResetToBuiltin = () => {
-    const fresh = createInitialRepositoryState();
+  const handleClearAllInternalData = () => {
     setRepoState((prev) => ({
-      ...fresh,
-      savedAnalyses: prev.savedAnalyses,
+      ...prev,
+      activeVersionId: '',
+      versions: [],
+      comparisonDataset: null,
     }));
-    const builtin = getActiveVersion(fresh);
-    syncInputToRows(builtin.rows);
+    syncInputToRows([]);
     setAnalysisResult(null);
+    setCurrentAnalysisId(null);
+  };
+
+  const handleUpsertExternalSource = (source: ExternalSourceConfig) => {
+    setRepoState((prev) => upsertExternalSourceInRepository(prev, source));
+  };
+
+  const handleRemoveExternalSource = (sourceId: string) => {
+    setRepoState((prev) => removeExternalSourceFromRepository(prev, sourceId));
+  };
+
+  const executeAnalysisForInput = async (targetInput: LaunchInput) => {
+    setIsAnalyzing(true);
+    try {
+      let liveSearchResults = [] as ReturnType<typeof getAllExternalRecords>;
+      let sourceLogs = [] as LaunchAnalysisResult['explainability']['externalSourcesChecked'];
+
+      if (useExternalInAnalysis && repoState.externalSources.some((s) => s.enabled)) {
+        const live = await searchLiveExternalAnalogs(targetInput, repoState.externalSources);
+        liveSearchResults = live.results;
+        sourceLogs = live.logs;
+      }
+
+      const result = analyzeNewProduct(
+        targetInput,
+        activeRows,
+        activeSourceLabel,
+        activeValidation,
+        {
+          syncedRecords: externalRecords,
+          liveSearchResults,
+          sourceLogs,
+          pastExpertAssessments,
+        }
+      );
+
+      const newId = `an-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const saved: SavedAnalysisRecord = {
+        id: newId,
+        createdAt: result.analyzedAt,
+        datasetVersionId: activeVersion?.id || 'none',
+        datasetLabel: activeSourceLabel,
+        input: { ...targetInput },
+        result,
+      };
+
+      setAnalysisResult(result);
+      setCurrentAnalysisId(newId);
+      setRepoState((prev) => addSavedAnalysisToRepository(prev, saved));
+    } finally {
+      setIsAnalyzing(false);
+    }
   };
 
   const handleRunAnalysis = () => {
-    const result = analyzeNewProduct(input, activeRows, activeVersion.label, activeValidation);
-    setAnalysisResult(result);
+    void executeAnalysisForInput(input);
+  };
 
-    const saved: SavedAnalysisRecord = {
-      id: `an-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      createdAt: result.analyzedAt,
-      datasetVersionId: activeVersion.id,
-      datasetLabel: activeVersion.label,
-      input: { ...input },
-      result,
+  const handleSaveExpertAssessment = (
+    draft: Omit<ExpertAssessmentRecord, 'id' | 'createdAt' | 'updatedAt'>
+  ) => {
+    if (!currentAnalysisId) return;
+    const now = new Date().toISOString();
+    const record: ExpertAssessmentRecord = {
+      ...draft,
+      id: currentSavedRecord?.expertAssessment?.id || `exp-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      createdAt: currentSavedRecord?.expertAssessment?.createdAt || now,
+      updatedAt: now,
     };
-    setRepoState((prev) => addSavedAnalysisToRepository(prev, saved));
+    setRepoState((prev) => saveExpertAssessmentToRepository(prev, currentAnalysisId, record));
   };
 
   const handleSaveBatchResults = (records: Array<{ input: LaunchInput; result: LaunchAnalysisResult }>) => {
@@ -296,8 +409,8 @@ export default function App() {
         next = addSavedAnalysisToRepository(next, {
           id: `an-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           createdAt: rec.result.analyzedAt,
-          datasetVersionId: activeVersion.id,
-          datasetLabel: activeVersion.label,
+          datasetVersionId: activeVersion?.id || 'none',
+          datasetLabel: activeSourceLabel,
           input: rec.input,
           result: rec.result,
         });
@@ -314,24 +427,27 @@ export default function App() {
     const nextInput: LaunchInput = {
       name: `Новинка по аналогу: ${sku.name}`,
       description: `На основе референса SKU ${sku.id}`,
+      ingredients: sku.ingredients || '',
       category: sku.category,
       customCategory: '',
       useCustomCategory: false,
       group: sku.group,
       customGroup: '',
       way: sku.way,
+      packageSize: sku.packageSize || 0,
+      packageUnit: sku.packageUnit || 'г',
       price: Math.round(sku.price),
       costPrice: sku.costPrice !== null ? Math.round(sku.costPrice) : Math.round(sku.price * (1 - sku.rate)),
       season: validSeason,
-      plannedLaunchDate: '2026-07-01',
+      plannedLaunchDate: new Date().toISOString().slice(0, 10),
       stores: sku.stores,
       geo: 'Москва и МО',
       targetAudience: '',
       competitiveAdvantages: '',
     };
     setInput(nextInput);
-    setAnalysisResult(analyzeNewProduct(nextInput, activeRows, activeVersion.label, activeValidation));
     setActiveTab('estimate');
+    void executeAnalysisForInput(nextInput);
   };
 
   const handleAnalyzeCategory = (category: string, group?: string) => {
@@ -348,6 +464,7 @@ export default function App() {
     };
     setInput(nextInput);
     setAnalysisResult(null);
+    setCurrentAnalysisId(null);
     setActiveTab('estimate');
   };
 
@@ -355,6 +472,7 @@ export default function App() {
     const params = new URLSearchParams();
     params.set('tab', 'estimate');
     if (input.name) params.set('name', input.name);
+    if (input.ingredients) params.set('ing', input.ingredients);
     if (input.description) params.set('desc', input.description);
     params.set('useCustom', input.useCustomCategory ? '1' : '0');
     if (input.useCustomCategory) {
@@ -364,6 +482,8 @@ export default function App() {
       if (input.group) params.set('grp', input.group);
       if (input.way) params.set('way', input.way);
     }
+    if (input.packageSize) params.set('pkgSize', String(input.packageSize));
+    params.set('pkgUnit', input.packageUnit);
     params.set('price', String(input.price));
     params.set('cost', String(input.costPrice));
     params.set('season', input.season);
@@ -438,10 +558,12 @@ export default function App() {
           </nav>
 
           <div className="border-t border-white/15 px-4 py-4 text-[11px] text-emerald-100/80">
-            <div className="font-semibold text-white">Активная версия v{activeVersion.versionNumber}</div>
-            <div className="mt-0.5 truncate">{activeVersion.label}</div>
+            <div className="font-semibold text-white">
+              {activeVersion ? `Активная база v${activeVersion.versionNumber}` : 'Внутренняя база не загружена'}
+            </div>
+            <div className="mt-0.5 truncate">{activeSourceLabel}</div>
             <div className="mt-1 font-mono text-emerald-200 tabular-nums">
-              {formatInt(activeRows.length)} SKU · {activeVersion.categoriesCount} категорий
+              {formatInt(activeRows.length)} SKU · внеш. {formatInt(externalRecords.length)}
             </div>
           </div>
         </aside>
@@ -517,16 +639,25 @@ export default function App() {
                     className="mt-0.5 flex flex-wrap items-center gap-1.5 text-left text-xs text-gray-600 hover:text-[#14533D]"
                   >
                     <Activity className="h-3.5 w-3.5 shrink-0 text-[#14533D]" />
-                    <span>
-                      Аналитика построена на базе:{' '}
-                      <span className="font-semibold text-gray-900">{activeVersion.label}</span>,{' '}
-                      <span className="font-mono text-[11px] text-gray-600 tabular-nums">
-                        {activeFormattedDate}
-                      </span>{' '}
-                      <span className="font-mono text-[11px] text-[#14533D] tabular-nums">
-                        ({formatInt(activeRows.length)} SKU)
+                    {activeVersion ? (
+                      <span>
+                        Аналитика построена на базе:{' '}
+                        <span className="font-semibold text-gray-900">{activeVersion.label}</span>,{' '}
+                        <span className="font-mono text-[11px] text-gray-600 tabular-nums">
+                          {activeFormattedDate}
+                        </span>{' '}
+                        <span className="font-mono text-[11px] text-[#14533D] tabular-nums">
+                          ({formatInt(activeRows.length)} SKU · внеш. {formatInt(externalRecords.length)})
+                        </span>
                       </span>
-                    </span>
+                    ) : (
+                      <span>
+                        Внутренняя база не загружена · подключено внешних источников:{' '}
+                        <span className="font-semibold text-[#14533D]">
+                          {repoState.externalSources.filter((s) => s.status === 'connected').length}
+                        </span>
+                      </span>
+                    )}
                   </button>
                 </div>
               </div>
@@ -538,7 +669,7 @@ export default function App() {
                   className="inline-flex items-center gap-1.5 rounded border border-[#14533D] bg-[#ECFDF5] px-3 py-1.5 text-xs font-semibold text-[#14533D] hover:bg-emerald-100"
                 >
                   <Database className="h-3.5 w-3.5" />
-                  Загрузить таблицу
+                  Загрузить таблицу / источники
                 </button>
                 <button
                   type="button"
@@ -557,6 +688,7 @@ export default function App() {
               <HomeDashboardView
                 activeVersion={activeVersion}
                 comparisonCount={repoState.comparisonDataset?.rows.length ?? null}
+                externalSources={repoState.externalSources}
                 savedAnalyses={repoState.savedAnalyses}
                 onNavigate={(t) => setActiveTab(t)}
               />
@@ -566,11 +698,18 @@ export default function App() {
               <LaunchEvaluatorView
                 input={input}
                 activeRows={activeRows}
-                sourceLabel={activeVersion.label}
+                sourceLabel={activeSourceLabel}
+                externalSources={repoState.externalSources}
+                useExternalInAnalysis={useExternalInAnalysis}
+                isAnalyzing={isAnalyzing}
                 analysisResult={analysisResult}
+                currentAnalysisId={currentAnalysisId}
+                existingExpertAssessment={currentSavedRecord?.expertAssessment}
                 onChangeInput={setInput}
+                onToggleUseExternal={setUseExternalInAnalysis}
                 onRunAnalysis={handleRunAnalysis}
                 onSelectSku={setSelectedSku}
+                onSaveExpertAssessment={handleSaveExpertAssessment}
                 onCopyTestLink={handleCopyTestLink}
                 copiedLink={copiedLink}
               />
@@ -582,17 +721,20 @@ export default function App() {
                 versions={repoState.versions}
                 comparisonLabel={repoState.comparisonDataset?.label ?? null}
                 comparisonCount={repoState.comparisonDataset?.rows.length ?? null}
+                externalSources={repoState.externalSources}
                 onCommitDataset={handleCommitDataset}
                 onSwitchVersion={handleSwitchVersion}
-                onResetToBuiltin={handleResetToBuiltin}
+                onClearAllInternalData={handleClearAllInternalData}
+                onUpsertExternalSource={handleUpsertExternalSource}
+                onRemoveExternalSource={handleRemoveExternalSource}
               />
             )}
 
             {activeTab === 'analytics' && (
               <AnalyticsDashboardView
                 rows={activeRows}
-                funnel={activeVersion.funnel}
-                sourceLabel={activeVersion.label}
+                funnel={activeFunnel}
+                sourceLabel={activeSourceLabel}
                 onSelectSku={setSelectedSku}
               />
             )}
@@ -600,7 +742,7 @@ export default function App() {
             {activeTab === 'categories' && (
               <CategoriesView
                 rows={activeRows}
-                sourceLabel={activeVersion.label}
+                sourceLabel={activeSourceLabel}
                 onAnalyzeCategory={handleAnalyzeCategory}
               />
             )}
@@ -608,8 +750,9 @@ export default function App() {
             {activeTab === 'catalog' && (
               <SkuCatalogView
                 rows={activeRows}
-                sourceLabel={activeVersion.label}
+                sourceLabel={activeSourceLabel}
                 comparisonDataset={repoState.comparisonDataset}
+                externalRecords={externalRecords}
                 onSelectSku={setSelectedSku}
               />
             )}
@@ -617,13 +760,15 @@ export default function App() {
             {activeTab === 'forecasts' && (
               <ForecastsView
                 activeRows={activeRows}
-                sourceLabel={activeVersion.label}
+                sourceLabel={activeSourceLabel}
                 validation={activeValidation}
+                externalRecords={externalRecords}
                 savedAnalyses={repoState.savedAnalyses}
                 currentAnalysis={analysisResult}
-                onOpenInputInEvaluator={(loadedInput, loadedResult) => {
+                onOpenInputInEvaluator={(loadedInput, loadedResult, analysisId) => {
                   setInput(loadedInput);
                   setAnalysisResult(loadedResult || null);
+                  setCurrentAnalysisId(analysisId || null);
                   setActiveTab('estimate');
                 }}
                 onSaveBatchResults={handleSaveBatchResults}
@@ -634,18 +779,17 @@ export default function App() {
               <HistoryView
                 savedAnalyses={repoState.savedAnalyses}
                 versions={repoState.versions}
-                activeVersionId={activeVersion.id}
+                activeVersionId={activeVersion?.id || ''}
                 onOpenSavedResult={(rec) => {
                   setInput(rec.input);
                   setAnalysisResult(rec.result);
+                  setCurrentAnalysisId(rec.id);
                   setActiveTab('estimate');
                 }}
                 onRerunOnActiveDb={(loadedInput) => {
                   setInput(loadedInput);
-                  setAnalysisResult(
-                    analyzeNewProduct(loadedInput, activeRows, activeVersion.label, activeValidation)
-                  );
                   setActiveTab('estimate');
+                  void executeAnalysisForInput(loadedInput);
                 }}
                 onSwitchVersion={handleSwitchVersion}
               />
@@ -655,15 +799,15 @@ export default function App() {
               <ModelAndPilotView
                 validation={activeValidation}
                 activeRowCount={activeRows.length}
-                sourceLabel={activeVersion.label}
+                sourceLabel={activeSourceLabel}
               />
             )}
           </main>
 
           <footer className="no-print border-t border-emerald-900/15 bg-white/70 px-4 py-3 text-[11px] text-gray-500 sm:px-6">
             ВКУСЛАБ · Лаборатория прогнозирования успешности новинок · База:{' '}
-            <span className="font-medium text-gray-800">{activeVersion.label}</span> (
-            {formatInt(activeRows.length)} SKU)
+            <span className="font-medium text-gray-800">{activeSourceLabel}</span> (
+            {formatInt(activeRows.length)} SKU · внеш. {formatInt(externalRecords.length)})
           </footer>
         </div>
       </div>

@@ -1,72 +1,22 @@
-import rawDataset from '../data/launchDataset.json';
 import type {
   ComparisonDatasetRecord,
   DatabaseVersionRecord,
   DatasetFunnelStats,
-  LaunchDataset,
+  ExpertAssessmentRecord,
+  ExternalProductRecord,
+  ExternalSourceConfig,
   RepositoryState,
   SaveMode,
   SavedAnalysisRecord,
   SkuRecord,
 } from '../types/launch';
 
-const RAW_BUILTIN = rawDataset as unknown as LaunchDataset;
-
-function normalizeBuiltinRows(): SkuRecord[] {
-  return RAW_BUILTIN.rows.map((r) => {
-    const estPrice = r.price > 0 ? r.price : 100;
-    const quantity = estPrice > 0 ? Math.max(0, Math.round(r.revenue / estPrice)) : 0;
-    const q30 = estPrice > 0 ? Math.max(0, Math.round(r.r30 / estPrice)) : 0;
-    const q60 = estPrice > 0 ? Math.max(0, Math.round(r.r60 / estPrice)) : 0;
-    const costPrice = r.price > 0 ? Math.max(0, r.price * (1 - r.rate)) : null;
-
-    return {
-      ...r,
-      firstSaleDate: r.date,
-      window90Closed: true,
-      quantity,
-      q30,
-      q60,
-      costPrice,
-    };
-  });
-}
-
-export function createBuiltinVersion(): DatabaseVersionRecord {
-  const rows = normalizeBuiltinRows();
-  const categoriesCount = new Set(rows.map((r) => r.category).filter(Boolean)).size;
-  const groupsCount = new Set(rows.map((r) => r.group).filter(Boolean)).size;
-
-  const funnel: DatasetFunnelStats = {
-    totalUploaded: 10909,
-    startedSales: 4032,
-    matureClosed: rows.length,
-    positiveGrowth: rows.filter((r) => r.target === 1).length,
-  };
-
-  return {
-    id: 'builtin-v1',
-    versionNumber: 1,
-    label: 'novelty_launch_2026.xlsx (стартовая база)',
-    fileNames: ['novelty_launch_2026.xlsx'],
-    saveMode: 'builtin',
-    createdAt: '2026-09-01T00:00:00.000Z',
-    totalUploadedRows: 10909,
-    processedRowsCount: rows.length,
-    categoriesCount,
-    groupsCount,
-    funnel,
-    rows,
-    isBuiltin: true,
-  };
-}
-
 export function createInitialRepositoryState(): RepositoryState {
-  const builtin = createBuiltinVersion();
   return {
-    activeVersionId: builtin.id,
-    versions: [builtin],
+    activeVersionId: '',
+    versions: [],
     comparisonDataset: null,
+    externalSources: [],
     savedAnalyses: [],
   };
 }
@@ -76,6 +26,38 @@ const DB_VERSION = 1;
 const STORE_NAME = 'state_store';
 const STATE_KEY = 'repository_state_v2';
 const FALLBACK_LS_KEY = 'vkuslab_repository_fallback_v2';
+
+function sanitizeLoadedState(raw: Partial<RepositoryState>): RepositoryState {
+  // Audit rule: remove legacy builtin demo data (builtin-v1), preserve all real user uploads,
+  // external connections, and real saved analyses/expert assessments.
+  const rawVersions = Array.isArray(raw.versions) ? raw.versions : [];
+  const realVersions = rawVersions
+    .filter((v) => !v.isBuiltin && v.id !== 'builtin-v1')
+    .map((v) => ({
+      ...v,
+      rows: Array.isArray(v.rows)
+        ? v.rows.map((r) => ({
+            ...r,
+            packageSize: r.packageSize ?? null,
+            packageUnit: r.packageUnit ?? null,
+            dataOrigin: r.dataOrigin || ('internal' as const),
+            sourceName: r.sourceName || v.label || 'Загруженная таблица',
+          }))
+        : [],
+    }));
+
+  const validActiveId = realVersions.some((v) => v.id === raw.activeVersionId)
+    ? (raw.activeVersionId as string)
+    : realVersions[0]?.id || '';
+
+  return {
+    activeVersionId: validActiveId,
+    versions: realVersions,
+    comparisonDataset: raw.comparisonDataset || null,
+    externalSources: Array.isArray(raw.externalSources) ? raw.externalSources : [],
+    savedAnalyses: Array.isArray(raw.savedAnalyses) ? raw.savedAnalyses : [],
+  };
+}
 
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -106,8 +88,8 @@ export async function loadRepositoryState(): Promise<RepositoryState> {
       req.onerror = () => reject(req.error);
     });
     db.close();
-    if (stored && Array.isArray(stored.versions) && stored.versions.length > 0) {
-      return stored;
+    if (stored && typeof stored === 'object') {
+      return sanitizeLoadedState(stored);
     }
   } catch {
     // Fallback to localStorage below
@@ -116,9 +98,9 @@ export async function loadRepositoryState(): Promise<RepositoryState> {
   try {
     const raw = localStorage.getItem(FALLBACK_LS_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as RepositoryState;
-      if (parsed && Array.isArray(parsed.versions) && parsed.versions.length > 0) {
-        return parsed;
+      const parsed = JSON.parse(raw) as Partial<RepositoryState>;
+      if (parsed && typeof parsed === 'object') {
+        return sanitizeLoadedState(parsed);
       }
     }
   } catch {
@@ -141,22 +123,34 @@ export async function saveRepositoryState(state: RepositoryState): Promise<void>
     db.close();
     return;
   } catch {
-    // Fallback to localStorage for tiny datasets
+    // Fallback to localStorage for environments without IndexedDB
   }
 
   try {
     localStorage.setItem(FALLBACK_LS_KEY, JSON.stringify(state));
   } catch {
-    // Storage full
+    // Storage quota exceeded
   }
 }
 
-export function getActiveVersion(state: RepositoryState): DatabaseVersionRecord {
-  return (
-    state.versions.find((v) => v.id === state.activeVersionId) ||
-    state.versions[state.versions.length - 1] ||
-    createBuiltinVersion()
-  );
+export function getActiveVersion(state: RepositoryState): DatabaseVersionRecord | null {
+  if (state.versions.length === 0) return null;
+  return state.versions.find((v) => v.id === state.activeVersionId) || state.versions[0] || null;
+}
+
+export function getAllExternalRecords(state: RepositoryState): ExternalProductRecord[] {
+  const all: ExternalProductRecord[] = [];
+  const seen = new Set<string>();
+  for (const src of state.externalSources) {
+    if (!src.enabled) continue;
+    for (const r of src.records || []) {
+      const key = `${src.id}|${r.name.toLowerCase()}|${r.sourceUrl}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      all.push(r);
+    }
+  }
+  return all;
 }
 
 export function mergeRecordsByKey(
@@ -232,7 +226,7 @@ export function commitDatasetToRepository(
   let nextFunnel: DatasetFunnelStats;
   let summary = '';
 
-  if (params.saveMode === 'replace') {
+  if (params.saveMode === 'replace' || !active) {
     nextRows = params.incomingRows;
     nextFunnel = {
       totalUploaded: params.incomingFunnel.totalUploaded,
@@ -240,7 +234,7 @@ export function commitDatasetToRepository(
       matureClosed: nextRows.length,
       positiveGrowth: nextRows.filter((r) => r.target === 1).length,
     };
-    summary = `База полностью заменена: ${nextRows.length} активных SKU (из ${params.incomingFunnel.totalUploaded} строк).`;
+    summary = `Подключена база данных «${params.label}»: ${nextRows.length} SKU (из ${params.incomingFunnel.totalUploaded} строк).`;
   } else {
     const merged = mergeRecordsByKey(active.rows, params.incomingRows, params.saveMode);
     nextRows = merged.rows;
@@ -279,7 +273,7 @@ export function commitDatasetToRepository(
     nextState: {
       ...prevState,
       activeVersionId: newVersion.id,
-      versions: [newVersion, ...prevState.versions].slice(0, 10),
+      versions: [newVersion, ...prevState.versions].slice(0, 12),
     },
     summary,
   };
@@ -292,5 +286,41 @@ export function addSavedAnalysisToRepository(
   return {
     ...prevState,
     savedAnalyses: [analysis, ...prevState.savedAnalyses].slice(0, 50),
+  };
+}
+
+export function saveExpertAssessmentToRepository(
+  prevState: RepositoryState,
+  analysisId: string,
+  assessment: ExpertAssessmentRecord
+): RepositoryState {
+  return {
+    ...prevState,
+    savedAnalyses: prevState.savedAnalyses.map((item) =>
+      item.id === analysisId ? { ...item, expertAssessment: assessment } : item
+    ),
+  };
+}
+
+export function upsertExternalSourceInRepository(
+  prevState: RepositoryState,
+  source: ExternalSourceConfig
+): RepositoryState {
+  const exists = prevState.externalSources.some((s) => s.id === source.id);
+  return {
+    ...prevState,
+    externalSources: exists
+      ? prevState.externalSources.map((s) => (s.id === source.id ? source : s))
+      : [source, ...prevState.externalSources],
+  };
+}
+
+export function removeExternalSourceFromRepository(
+  prevState: RepositoryState,
+  sourceId: string
+): RepositoryState {
+  return {
+    ...prevState,
+    externalSources: prevState.externalSources.filter((s) => s.id !== sourceId),
   };
 }

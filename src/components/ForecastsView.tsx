@@ -20,7 +20,10 @@ import {
   exportRowsToXlsx,
   parseMultipleSpreadsheetFiles,
 } from '../lib/tableParser';
+import { parseQuantityAndUnit } from '../lib/units';
 import type {
+  ExpertAssessmentRecord,
+  ExternalProductRecord,
   LaunchAnalysisResult,
   LaunchInput,
   SavedAnalysisRecord,
@@ -33,9 +36,10 @@ interface ForecastsViewProps {
   activeRows: SkuRecord[];
   sourceLabel: string;
   validation: ValidationSummary;
+  externalRecords: ExternalProductRecord[];
   savedAnalyses: SavedAnalysisRecord[];
   currentAnalysis: LaunchAnalysisResult | null;
-  onOpenInputInEvaluator: (input: LaunchInput, result?: LaunchAnalysisResult) => void;
+  onOpenInputInEvaluator: (input: LaunchInput, result?: LaunchAnalysisResult, analysisId?: string) => void;
   onSaveBatchResults: (records: Array<{ input: LaunchInput; result: LaunchAnalysisResult }>) => void;
 }
 
@@ -51,6 +55,7 @@ export function ForecastsView({
   activeRows,
   sourceLabel,
   validation,
+  externalRecords,
   savedAnalyses,
   currentAnalysis,
   onOpenInputInEvaluator,
@@ -66,6 +71,7 @@ export function ForecastsView({
     datasetLabel: string;
     input: LaunchInput;
     result: LaunchAnalysisResult;
+    expertAssessment?: ExpertAssessmentRecord;
     isCurrent?: boolean;
   }> = [
     ...(currentAnalysis
@@ -86,6 +92,7 @@ export function ForecastsView({
       datasetLabel: a.datasetLabel,
       input: a.input,
       result: a.result,
+      expertAssessment: a.expertAssessment,
     })),
   ];
 
@@ -116,20 +123,28 @@ export function ForecastsView({
         const costPrice =
           Number(String(m.costPrice ? row[m.costPrice] : 0).replace(',', '.').replace(/\s+/g, '')) || 0;
         const stores =
-          Math.round(Number(String(m.stores ? row[m.stores] : 150).replace(/\s+/g, '')) || 150);
+          Math.round(Number(String(m.stores ? row[m.stores] : 0).replace(/\s+/g, '')) || 0);
         const season = normalizeSeasonValue(m.season ? row[m.season] : 'лето');
         const description = String(m.description ? row[m.description] : '').trim();
+        const ingredients = String(m.ingredients ? row[m.ingredients] : '').trim();
+        const parsedUnit = parseQuantityAndUnit(
+          m.packageSize ? row[m.packageSize] : name,
+          m.packageUnit ? row[m.packageUnit] : undefined
+        );
         const exists = Boolean(category && dbCategories.has(category.toLowerCase()));
 
         const input: LaunchInput = {
           name,
           description,
+          ingredients,
           category: exists ? category : '',
-          customCategory: exists ? '' : category || 'Новая категория',
+          customCategory: exists ? '' : category || 'Без категории',
           useCustomCategory: !exists,
           group: exists ? group : '',
           customGroup: exists ? '' : group,
           way: '',
+          packageSize: parsedUnit.size ?? 0,
+          packageUnit: parsedUnit.unit ?? 'г',
           price,
           costPrice,
           season,
@@ -140,7 +155,13 @@ export function ForecastsView({
           competitiveAdvantages: '',
         };
 
-        const result = analyzeNewProduct(input, activeRows, sourceLabel, validation);
+        const result = analyzeNewProduct(
+          input,
+          activeRows,
+          sourceLabel || 'Внутренняя база не загружена',
+          validation,
+          { syncedRecords: externalRecords }
+        );
         computed.push({ input, result });
       }
 
@@ -149,7 +170,7 @@ export function ForecastsView({
       } else {
         onSaveBatchResults(computed);
         setBatchStatus(
-          `Рассчитано ${computed.length} прогнозов по текущей базе «${sourceLabel}» и добавлено в таблицу ниже.`
+          `Рассчитано ${computed.length} прогнозов по текущей базе «${sourceLabel || 'без внутренней БД'}» и добавлено в таблицу ниже.`
         );
       }
     } catch (e) {
@@ -165,6 +186,7 @@ export function ForecastsView({
       items.map((item) => ({
         Новинка: item.input.name,
         Категория: item.result.categoryAnalysis.categoryName,
+        Фасовка: item.result.inputUnitBreakdown.packageDisplay,
         Цена: item.input.price,
         Себестоимость: item.input.costPrice,
         Магазины: item.input.stores,
@@ -178,7 +200,8 @@ export function ForecastsView({
           item.result.forecast.expectedMarginRate !== null
             ? Number((item.result.forecast.expectedMarginRate * 100).toFixed(1))
             : null,
-        Итоговое_решение: item.result.decision.code,
+        Системное_решение: item.result.decision.code,
+        Решение_менеджера: item.expertAssessment?.managerDecision || '',
         База_данных: item.datasetLabel,
       })),
       'Прогнозы_новинок'
@@ -192,7 +215,7 @@ export function ForecastsView({
           <div>
             <h2 className="text-base font-bold text-gray-900">Прогнозы по новинкам и пакетная оценка ТЗ</h2>
             <p className="mt-0.5 text-xs text-gray-500">
-              Сравнение сценариев на 30 / 60 / 90 дней, рассчитанных по активной базе «{sourceLabel}».
+              Сравнение сценариев на 30 / 60 / 90 дней по базе «{sourceLabel || 'не загружена'}» и подключённым внешним источникам.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -244,11 +267,10 @@ export function ForecastsView({
         {items.length === 0 ? (
           <div className="mt-6 border border-dashed border-gray-300 bg-[#FAF8F3] px-6 py-10 text-center">
             <TrendingUp className="mx-auto h-8 w-8 text-[#14533D]/70" />
-            <div className="mt-2 text-sm font-semibold text-gray-900">
-              Пока нет рассчитанных прогнозов
-            </div>
+            <div className="mt-2 text-sm font-semibold text-gray-900">Пока нет рассчитанных прогнозов</div>
             <p className="mx-auto mt-1 max-w-md text-xs text-gray-600">
-              Заполните параметры нового продукта во вкладке «Анализ новинки» или загрузите Excel-список кандидатов кнопкой выше.
+              Заполните параметры нового продукта во вкладке «Анализ новинки» или загрузите Excel-список кандидатов
+              кнопкой выше.
             </p>
           </div>
         ) : (
@@ -262,7 +284,7 @@ export function ForecastsView({
                   <th className="py-2 px-2 text-right">Выручка 60 дн.</th>
                   <th className="py-2 px-2 text-right">Выручка 90 дн. (P25–P75)</th>
                   <th className="py-2 px-2 text-right">Маржа %</th>
-                  <th className="py-2 px-2">Решение</th>
+                  <th className="py-2 px-2">Решение (Система / Эксперт)</th>
                   <th className="py-2 pl-2 text-right">Действие</th>
                 </tr>
               </thead>
@@ -281,7 +303,8 @@ export function ForecastsView({
                           )}
                         </div>
                         <div className="text-[11px] text-gray-500">
-                          {item.result.categoryAnalysis.categoryName} · {item.result.sufficiency}
+                          {item.result.categoryAnalysis.categoryName} · {item.result.inputUnitBreakdown.packageDisplay} ·{' '}
+                          {item.result.sufficiency}
                         </div>
                       </td>
                       <td className="whitespace-nowrap py-2.5 px-2 text-right font-mono text-gray-700 tabular-nums">
@@ -302,13 +325,24 @@ export function ForecastsView({
                       <td className="whitespace-nowrap py-2.5 px-2 text-right font-mono text-gray-800 tabular-nums">
                         {formatPercent(f.expectedMarginRate)}
                       </td>
-                      <td className="py-2.5 px-2 text-[11px] font-semibold text-gray-900">
-                        {item.result.decision.code}
+                      <td className="py-2.5 px-2 text-[11px]">
+                        <div className="font-semibold text-gray-900">{item.result.decision.code}</div>
+                        {item.expertAssessment && (
+                          <div className="mt-0.5 font-semibold text-[#14533D]">
+                            Эксперт: {item.expertAssessment.managerDecision}
+                          </div>
+                        )}
                       </td>
                       <td className="py-2.5 pl-2 text-right">
                         <button
                           type="button"
-                          onClick={() => onOpenInputInEvaluator(item.input, item.result)}
+                          onClick={() =>
+                            onOpenInputInEvaluator(
+                              item.input,
+                              item.result,
+                              item.isCurrent ? undefined : item.id
+                            )
+                          }
                           className="inline-flex items-center gap-1 rounded border border-gray-300 bg-white px-2.5 py-1 text-[11px] font-medium text-gray-800 hover:bg-gray-50"
                         >
                           Открыть

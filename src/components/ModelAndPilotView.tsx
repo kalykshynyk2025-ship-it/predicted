@@ -80,7 +80,7 @@ export function ModelAndPilotView({
             Хронологическая проверка на активной базе
           </div>
           <p className="mt-2 text-xs leading-relaxed text-gray-700">
-            Источник: <span className="font-semibold text-gray-900">{sourceLabel}</span> ({formatInt(activeRowCount)} SKU).{' '}
+            Источник: <span className="font-semibold text-gray-900">{sourceLabel || 'Не загружена'}</span> ({formatInt(activeRowCount)} SKU).{' '}
             {validation.splitLabel}.
           </p>
 
