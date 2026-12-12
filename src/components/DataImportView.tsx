@@ -28,6 +28,7 @@ import {
   SCHEMA_FIELD_META,
   computeSheetAudit,
   downloadSampleTemplate,
+  extractGoogleSheetInfo,
   fetchGoogleSheetEntry,
   normalizeSheetToRecords,
   parseMultipleSpreadsheetFiles,
@@ -41,6 +42,8 @@ import type {
   ExternalSourceConfig,
   ExternalSourceStatus,
   ExternalSourceType,
+  GoogleSheetAccessStatus,
+  GoogleSheetSourceConfig,
   InferredColumnType,
   SaveMode,
   SkuRecord,
@@ -52,6 +55,8 @@ interface DataImportViewProps {
   comparisonLabel: string | null;
   comparisonCount: number | null;
   externalSources: ExternalSourceConfig[];
+  googleSheets: GoogleSheetSourceConfig[];
+  openAddGoogleSheetSignal?: number;
   onCommitDataset: (params: {
     saveMode: SaveMode;
     label: string;
@@ -63,6 +68,8 @@ interface DataImportViewProps {
   onClearAllInternalData: () => void;
   onUpsertExternalSource: (source: ExternalSourceConfig) => void;
   onRemoveExternalSource: (sourceId: string) => void;
+  onUpsertGoogleSheet: (sheet: GoogleSheetSourceConfig) => void;
+  onRemoveGoogleSheet: (sheetId: string) => void;
 }
 
 const TYPE_LABELS: Record<InferredColumnType, string> = {
@@ -94,19 +101,38 @@ const EXT_STATUS_META: Record<ExternalSourceStatus, { label: string; cls: string
   idle: { label: 'Не проверен', cls: 'bg-gray-200 text-gray-700', isError: false },
 };
 
+const GSHEET_STATUS_META: Record<GoogleSheetAccessStatus, { label: string; cls: string; isError: boolean }> = {
+  ready: { label: 'Готова к импорту', cls: 'bg-[#ECFDF5] text-[#14533D]', isError: false },
+  imported: { label: 'Импортирована', cls: 'bg-[#14533D] text-white', isError: false },
+  idle: { label: 'Не проверялась', cls: 'bg-gray-200 text-gray-700', isError: false },
+  auth_error: { label: 'Ошибка доступа', cls: 'bg-red-100 text-red-800', isError: true },
+  connection_error: { label: 'Ошибка соединения', cls: 'bg-red-100 text-red-800', isError: true },
+  format_error: { label: 'Ошибка формата', cls: 'bg-red-100 text-red-800', isError: true },
+};
+
 export function DataImportView({
   activeVersion,
   versions,
   comparisonLabel,
   comparisonCount,
   externalSources,
+  googleSheets,
+  openAddGoogleSheetSignal,
   onCommitDataset,
   onSwitchVersion,
   onClearAllInternalData,
   onUpsertExternalSource,
   onRemoveExternalSource,
+  onUpsertGoogleSheet,
+  onRemoveGoogleSheet,
 }: DataImportViewProps) {
+  const [selectedGoogleSheetId, setSelectedGoogleSheetId] = useState<string>(
+    () => googleSheets[0]?.id || ''
+  );
+  const [showAddGoogleSheetForm, setShowAddGoogleSheetForm] = useState(false);
+  const [gsheetName, setGsheetName] = useState('');
   const [gsheetUrl, setGsheetUrl] = useState('');
+  const [importingSheetId, setImportingSheetId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -124,6 +150,20 @@ export function DataImportView({
   const [extQuery, setExtQuery] = useState('мармелад');
   const [busySourceId, setBusySourceId] = useState<string | null>(null);
   const [extNotice, setExtNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!googleSheets.some((g) => g.id === selectedGoogleSheetId) && googleSheets[0]) {
+      setSelectedGoogleSheetId(googleSheets[0].id);
+    }
+  }, [googleSheets, selectedGoogleSheetId]);
+
+  useEffect(() => {
+    if (openAddGoogleSheetSignal && openAddGoogleSheetSignal > 0) {
+      setShowAddGoogleSheetForm(true);
+      const el = document.getElementById('google-sheets-panel');
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [openAddGoogleSheetSignal]);
 
   useEffect(() => {
     void fetchServerCapabilities().then((caps) => {
@@ -179,24 +219,131 @@ export function DataImportView({
     }
   };
 
-  const handleGoogleSheetLoad = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!gsheetUrl.trim()) return;
+  const handleImportGoogleSheetSource = async (targetSheet: GoogleSheetSourceConfig) => {
     setLoading(true);
+    setImportingSheetId(targetSheet.id);
     setError(null);
     setStatusMsg(null);
     setConfirmedLowConfidence(false);
+
     try {
-      const entry = await fetchGoogleSheetEntry(gsheetUrl);
-      setEntries((prev) => [...prev, entry]);
+      const entry = await fetchGoogleSheetEntry(targetSheet.url, targetSheet.name);
+      setEntries((prev) => {
+        const filtered = prev.filter((item) => item.fileName !== targetSheet.name);
+        return [entry, ...filtered];
+      });
       setActiveEntryId(entry.id);
-      setMapping(entry.sheets[0].detectedMapping);
-      setGsheetUrl('');
+      const firstSheet = entry.sheets[0];
+      setMapping(firstSheet.detectedMapping);
+
+      const sheetNames = entry.sheets.map((s) => s.sheetName);
+
+      if (
+        firstSheet.detectedMapping.name &&
+        firstSheet.audit.lowConfidenceFields.length === 0
+      ) {
+        const { records, funnel } = normalizeSheetToRecords(
+          firstSheet.rows,
+          firstSheet.detectedMapping,
+          targetSheet.name
+        );
+
+        if (records.length > 0) {
+          onCommitDataset({
+            saveMode: 'replace',
+            label: targetSheet.name,
+            fileNames: [targetSheet.name],
+            incomingRows: records,
+            incomingFunnel: funnel,
+          });
+
+          const nowIso = new Date().toISOString();
+          onUpsertGoogleSheet({
+            ...targetSheet,
+            status: 'imported',
+            lastImportedAt: nowIso,
+            sheetNames,
+            recordsCount: records.length,
+            statusMessage: `Импортировано ${formatInt(records.length)} SKU (из ${formatInt(
+              funnel.totalUploaded
+            )} строк), листы: ${sheetNames.join(', ')}.`,
+          });
+
+          setStatusMsg(
+            `Google Таблица «${targetSheet.name}» импортирована (листы: ${sheetNames.join(
+              ', '
+            )}): ${formatInt(records.length)} SKU из ${formatInt(
+              funnel.totalUploaded
+            )} строк. Данные уже активны в категориях, графиках, аналогах и анализе новинок.`
+          );
+          return;
+        }
+      }
+
+      onUpsertGoogleSheet({
+        ...targetSheet,
+        status: 'ready',
+        sheetNames,
+        statusMessage: `Таблица прочитана (листы: ${sheetNames.join(
+          ', '
+        )}). Проверьте сопоставление столбцов ниже и сохраните базу.`,
+      });
+      setStatusMsg(
+        `Google Таблица «${targetSheet.name}» прочитана (листы: ${sheetNames.join(
+          ', '
+        )}). Проверьте сопоставление столбцов ниже и выберите режим сохранения.`
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Ошибка загрузки Google Таблицы.');
+      const errMsg =
+        err instanceof Error
+          ? err.message
+          : 'Ошибка доступа к Google Таблице. Проверьте настройки доступа или авторизацию Google.';
+      const lower = errMsg.toLowerCase();
+      const status: GoogleSheetAccessStatus =
+        lower.includes('доступ') || lower.includes('закрыт') || lower.includes('авторизац')
+          ? 'auth_error'
+          : lower.includes('формат') || lower.includes('ссылк')
+          ? 'format_error'
+          : 'connection_error';
+
+      onUpsertGoogleSheet({
+        ...targetSheet,
+        status,
+        statusMessage: errMsg,
+      });
+      setError(errMsg);
     } finally {
       setLoading(false);
+      setImportingSheetId(null);
     }
+  };
+
+  const handleConnectGoogleSheet = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const info = extractGoogleSheetInfo(gsheetUrl);
+    if (!info) {
+      setError('Некорректная ссылка. Нужна ссылка вида https://docs.google.com/spreadsheets/d/...');
+      return;
+    }
+
+    const cleanName = gsheetName.trim() || `Google Таблица (${info.id.slice(0, 8)}…)`;
+    const newSource: GoogleSheetSourceConfig = {
+      id: `gsheet-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      name: cleanName,
+      url: info.cleanUrl,
+      isPreset: false,
+      status: 'idle',
+      statusMessage: 'Подключена. Идёт чтение данных...',
+      lastImportedAt: null,
+    };
+
+    onUpsertGoogleSheet(newSource);
+    setSelectedGoogleSheetId(newSource.id);
+    setGsheetName('');
+    setGsheetUrl('');
+    setShowAddGoogleSheetForm(false);
+
+    await handleImportGoogleSheetSource(newSource);
   };
 
   const handleSheetChange = (entryId: string, sheetName: string) => {
@@ -556,37 +703,171 @@ export function DataImportView({
           </label>
         </div>
 
-        <div className="border border-gray-200 bg-white p-5">
-          <div className="flex items-center gap-2 text-base font-semibold text-gray-900">
-            <Link2 className="h-4 w-4 text-[#14533D]" />
-            Ссылка на Google Таблицу (Google Sheets)
-          </div>
-          <p className="mt-1 text-xs text-gray-500">
-            Для таблиц с доступом по ссылке («Читатель»). Можно загружать вместе с Excel-файлами.
-          </p>
-
-          <form onSubmit={handleGoogleSheetLoad} className="mt-4 space-y-3">
+        <div id="google-sheets-panel" className="border border-gray-200 bg-white p-5">
+          <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
-              <label htmlFor="db-gsheet" className="block text-xs font-semibold text-gray-700">
-                URL Google Таблицы
-              </label>
-              <input
-                id="db-gsheet"
-                type="url"
-                value={gsheetUrl}
-                onChange={(e) => setGsheetUrl(e.target.value)}
-                placeholder="https://docs.google.com/spreadsheets/d/..."
-                className="mt-1 w-full rounded border border-gray-300 bg-white px-3 py-2 text-xs text-gray-900 focus:border-[#14533D] focus:outline-none"
-              />
+              <div className="flex items-center gap-2 text-base font-semibold text-gray-900">
+                <Link2 className="h-4 w-4 text-[#14533D]" />
+                Подключение Google Таблиц (Google Sheets)
+              </div>
+              <p className="mt-1 text-xs text-gray-500">
+                Выберите таблицу из списка доступных источников или подключите новую по ссылке.
+              </p>
             </div>
             <button
-              type="submit"
-              disabled={loading || !gsheetUrl.trim()}
+              type="button"
+              onClick={() => setShowAddGoogleSheetForm((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 rounded border border-[#14533D] bg-[#ECFDF5] px-3 py-1.5 text-xs font-semibold text-[#14533D] hover:bg-emerald-100"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Подключить Google Таблицу
+            </button>
+          </div>
+
+          {showAddGoogleSheetForm && (
+            <form
+              onSubmit={handleConnectGoogleSheet}
+              className="mt-3 space-y-2.5 border border-gray-200 bg-[#FAF8F3]/70 p-3"
+            >
+              <div className="text-xs font-semibold text-gray-800">Новая Google Таблица</div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <input
+                  type="text"
+                  value={gsheetName}
+                  onChange={(e) => setGsheetName(e.target.value)}
+                  placeholder="Название (напр. Ассортимент ноябрь)"
+                  className="w-full rounded border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-gray-900 focus:border-[#14533D] focus:outline-none"
+                />
+                <input
+                  id="db-gsheet"
+                  type="url"
+                  required
+                  value={gsheetUrl}
+                  onChange={(e) => setGsheetUrl(e.target.value)}
+                  placeholder="https://docs.google.com/spreadsheets/d/..."
+                  className="w-full rounded border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-gray-900 focus:border-[#14533D] focus:outline-none"
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={loading || !gsheetUrl.trim()}
+                  className="inline-flex items-center gap-1.5 rounded bg-[#14533D] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#104231] disabled:opacity-50"
+                >
+                  {loading ? 'Загружаем...' : 'Добавить и импортировать'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowAddGoogleSheetForm(false)}
+                  className="rounded border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50"
+                >
+                  Отмена
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* Available Google Sheets list */}
+          <div className="mt-3 space-y-2">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-gray-500">
+              Доступные источники Google Таблиц ({googleSheets.length})
+            </div>
+            <div className="space-y-2">
+              {googleSheets.map((gs) => {
+                const isSelected = gs.id === selectedGoogleSheetId;
+                const isBusy = importingSheetId === gs.id;
+                const meta = GSHEET_STATUS_META[gs.status] || GSHEET_STATUS_META.idle;
+                return (
+                  <div
+                    key={gs.id}
+                    onClick={() => setSelectedGoogleSheetId(gs.id)}
+                    className={`cursor-pointer border p-3 text-xs transition-colors ${
+                      isSelected
+                        ? 'border-[#14533D] bg-[#ECFDF5]/60'
+                        : 'border-gray-200 bg-[#FAF8F3]/50 hover:border-gray-300'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="flex min-w-0 flex-1 items-start gap-2">
+                        <input
+                          type="radio"
+                          name="selected-google-sheet"
+                          checked={isSelected}
+                          onChange={() => setSelectedGoogleSheetId(gs.id)}
+                          className="mt-0.5 accent-[#14533D]"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold text-gray-900">{gs.name}</span>
+                            <span className={`rounded px-2 py-0.5 font-mono text-[10px] font-semibold ${meta.cls}`}>
+                              {meta.label}
+                            </span>
+                            {gs.sheetNames && gs.sheetNames.length > 0 && (
+                              <span className="font-mono text-[10px] text-gray-600">
+                                Листы: {gs.sheetNames.join(', ')}
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 truncate font-mono text-[10px] text-gray-500">
+                            {gs.url}
+                          </div>
+                          <div
+                            className={`mt-1 text-[11px] ${
+                              meta.isError ? 'font-medium text-red-700' : 'text-gray-600'
+                            }`}
+                          >
+                            {isBusy ? 'Чтение листов и столбцов Google Таблицы...' : gs.statusMessage}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                        <a
+                          href={gs.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="rounded border border-gray-200 bg-white p-1 text-gray-500 hover:text-[#14533D]"
+                          title="Открыть таблицу в Google Sheets"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                        </a>
+                        {!gs.isPreset && (
+                          <button
+                            type="button"
+                            onClick={() => onRemoveGoogleSheet(gs.id)}
+                            className="rounded border border-gray-200 bg-white p-1 text-gray-400 hover:text-red-700"
+                            title="Удалить из списка"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-gray-200 pt-3">
+            <span className="text-[11px] text-gray-500">
+              {selectedGoogleSheetId
+                ? `Выбрано: «${googleSheets.find((g) => g.id === selectedGoogleSheetId)?.name || ''}»`
+                : 'Выберите таблицу из списка'}
+            </span>
+            <button
+              type="button"
+              disabled={loading || !selectedGoogleSheetId}
+              onClick={() => {
+                const target = googleSheets.find((g) => g.id === selectedGoogleSheetId);
+                if (target) void handleImportGoogleSheetSource(target);
+              }}
               className="inline-flex items-center gap-2 rounded bg-[#14533D] px-4 py-2 text-xs font-semibold text-white hover:bg-[#104231] disabled:opacity-50"
             >
-              {loading ? 'Загружаем...' : 'Считать Google Таблицу'}
+              <RefreshCw className={`h-3.5 w-3.5 ${importingSheetId ? 'animate-spin' : ''}`} />
+              {importingSheetId ? 'Импортируем...' : 'Импортировать'}
             </button>
-          </form>
+          </div>
         </div>
       </div>
 

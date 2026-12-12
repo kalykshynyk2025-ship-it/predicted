@@ -1611,6 +1611,227 @@ async function startServer() {
     });
   });
 
+  // Real Google Sheets downloader (supports full multi-sheet XLSX + CSV fallback + honest access checks)
+  app.post('/api/google-sheets/fetch', async (req, res) => {
+    const body = (req.body || {}) as { url?: string };
+    const rawUrl = String(body.url || '').trim();
+    if (!rawUrl) {
+      res.status(400).json({
+        ok: false,
+        statusCode: 'format_error',
+        httpStatus: 400,
+        message: 'Укажите ссылку на Google Таблицу.',
+      });
+      return;
+    }
+
+    let parsedUrl: URL;
+    try {
+      parsedUrl = await assertSafeExternalUrl(rawUrl);
+    } catch (err) {
+      res.status(200).json({
+        ok: false,
+        statusCode: 'connection_error',
+        httpStatus: 0,
+        message: err instanceof Error ? err.message : 'Некорректная ссылка на Google Таблицу.',
+      });
+      return;
+    }
+
+    const host = parsedUrl.hostname.toLowerCase();
+    if (host !== 'docs.google.com' && host !== 'sheets.googleapis.com') {
+      res.status(200).json({
+        ok: false,
+        statusCode: 'format_error',
+        httpStatus: 0,
+        message: 'Ожидается ссылка на Google Таблицу формата https://docs.google.com/spreadsheets/d/...',
+      });
+      return;
+    }
+
+    const idMatch = parsedUrl.pathname.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+    if (!idMatch) {
+      res.status(200).json({
+        ok: false,
+        statusCode: 'format_error',
+        httpStatus: 0,
+        message: 'Не удалось распознать идентификатор Google Таблицы в ссылке.',
+      });
+      return;
+    }
+
+    const spreadsheetId = idMatch[1];
+    const gidMatch = rawUrl.match(/[?#&]gid=(\d+)/);
+    const gid = gidMatch ? gidMatch[1] : '0';
+
+    const accessDeniedMsg =
+      'Нет доступа к Google Таблице: таблица закрыта. Предоставьте доступ по ссылке («Все, у кого есть ссылка — Читатель») или настройте авторизацию Google.';
+
+    const fetchWithTimeout = async (target: string, timeoutMs = 25000) => {
+      await assertSafeExternalUrl(target);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const resp = await fetch(target, {
+          method: 'GET',
+          headers: { 'User-Agent': USER_AGENT },
+          redirect: 'follow',
+          signal: controller.signal,
+        });
+        if (resp.url && resp.url !== target) {
+          await assertSafeExternalUrl(resp.url);
+        }
+        const buf = Buffer.from(await resp.arrayBuffer());
+        return {
+          status: resp.status,
+          finalUrl: resp.url || target,
+          contentType: (resp.headers.get('content-type') || '').toLowerCase(),
+          buf,
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    try {
+      // 1. Try full workbook (.xlsx) so ALL sheets (Sheet1, Sheet2, etc.) are read accurately
+      const xlsxUrl = `https://docs.google.com/spreadsheets/d/${spreadsheetId}/export?format=xlsx`;
+      const xlsxResp = await fetchWithTimeout(xlsxUrl, 25000);
+
+      if (
+        xlsxResp.status === 401 ||
+        xlsxResp.status === 403 ||
+        xlsxResp.finalUrl.includes('accounts.google.com')
+      ) {
+        res.status(200).json({
+          ok: false,
+          statusCode: 'auth_error',
+          httpStatus: xlsxResp.status,
+          message: accessDeniedMsg,
+        });
+        return;
+      }
+
+      if (xlsxResp.status === 404) {
+        res.status(200).json({
+          ok: false,
+          statusCode: 'connection_error',
+          httpStatus: 404,
+          message: 'Google Таблица не найдена (HTTP 404). Проверьте корректность ссылки.',
+        });
+        return;
+      }
+
+      const isZip =
+        xlsxResp.buf.length > 4 &&
+        xlsxResp.buf[0] === 0x50 &&
+        xlsxResp.buf[1] === 0x4b;
+
+      if (xlsxResp.status >= 200 && xlsxResp.status < 300 && isZip) {
+        res.status(200).json({
+          ok: true,
+          format: 'xlsx',
+          spreadsheetId,
+          gid,
+          byteLength: xlsxResp.buf.length,
+          base64Content: xlsxResp.buf.toString('base64'),
+          message: 'Google Таблица успешно загружена (XLSX, все листы).',
+        });
+        return;
+      }
+
+      if (xlsxResp.contentType.includes('text/html')) {
+        const htmlSample = xlsxResp.buf.subarray(0, 1024).toString('utf8').toLowerCase();
+        if (
+          htmlSample.includes('servicelogin') ||
+          htmlSample.includes('accounts.google.com') ||
+          htmlSample.includes('request access') ||
+          htmlSample.includes('запросить доступ')
+        ) {
+          res.status(200).json({
+            ok: false,
+            statusCode: 'auth_error',
+            httpStatus: xlsxResp.status,
+            message: accessDeniedMsg,
+          });
+          return;
+        }
+      }
+
+      // 2. Fallback to CSV endpoints
+      const csvUrls = [
+        `https://docs.google.com/spreadsheets/d/${spreadsheetId}/export?format=csv&gid=${gid}`,
+        `https://docs.google.com/spreadsheets/d/${spreadsheetId}/gviz/tq?tqx=out:csv&gid=${gid}`,
+      ];
+
+      let lastStatus = xlsxResp.status;
+      for (const csvUrl of csvUrls) {
+        const csvResp = await fetchWithTimeout(csvUrl, 20000);
+        lastStatus = csvResp.status;
+        if (
+          csvResp.status === 401 ||
+          csvResp.status === 403 ||
+          csvResp.finalUrl.includes('accounts.google.com')
+        ) {
+          res.status(200).json({
+            ok: false,
+            statusCode: 'auth_error',
+            httpStatus: csvResp.status,
+            message: accessDeniedMsg,
+          });
+          return;
+        }
+        if (csvResp.status >= 200 && csvResp.status < 300) {
+          const text = csvResp.buf.toString('utf8');
+          const trimmed = text.trim().toLowerCase();
+          if (trimmed && !trimmed.startsWith('<!doctype html') && !trimmed.startsWith('<html')) {
+            res.status(200).json({
+              ok: true,
+              format: 'csv',
+              spreadsheetId,
+              gid,
+              byteLength: csvResp.buf.length,
+              textContent: text,
+              message: 'Google Таблица загружена (CSV).',
+            });
+            return;
+          }
+          if (trimmed.includes('servicelogin') || trimmed.includes('accounts.google.com')) {
+            res.status(200).json({
+              ok: false,
+              statusCode: 'auth_error',
+              httpStatus: csvResp.status,
+              message: accessDeniedMsg,
+            });
+            return;
+          }
+        }
+      }
+
+      res.status(200).json({
+        ok: false,
+        statusCode: lastStatus === 401 || lastStatus === 403 ? 'auth_error' : 'connection_error',
+        httpStatus: lastStatus,
+        message:
+          lastStatus === 401 || lastStatus === 403
+            ? accessDeniedMsg
+            : `Не удалось считать Google Таблицу (HTTP ${lastStatus}). Проверьте доступ по ссылке или настройте авторизацию Google.`,
+      });
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === 'AbortError';
+      res.status(200).json({
+        ok: false,
+        statusCode: 'connection_error',
+        httpStatus: 0,
+        message: isAbort
+          ? 'Превышено время ожидания загрузки Google Таблицы.'
+          : err instanceof Error
+          ? err.message
+          : 'Сетевая ошибка при чтении Google Таблицы.',
+      });
+    }
+  });
+
   // Catch-all for unknown /api routes returning JSON (never HTML fallback!)
   app.use('/api/*', (_req, res) => {
     res.status(404).json({

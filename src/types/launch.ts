@@ -396,10 +396,31 @@ export interface ComparisonDatasetRecord {
   rows: SkuRecord[];
 }
 
+export type GoogleSheetAccessStatus =
+  | 'idle'
+  | 'ready'
+  | 'imported'
+  | 'auth_error'
+  | 'connection_error'
+  | 'format_error';
+
+export interface GoogleSheetSourceConfig {
+  id: string;
+  name: string;
+  url: string;
+  isPreset?: boolean;
+  status: GoogleSheetAccessStatus;
+  statusMessage: string;
+  lastImportedAt: string | null;
+  sheetNames?: string[];
+  recordsCount?: number;
+}
+
 export interface RepositoryState {
   activeVersionId: string;
   versions: DatabaseVersionRecord[];
   comparisonDataset: ComparisonDatasetRecord | null;
   externalSources: ExternalSourceConfig[];
+  googleSheets: GoogleSheetSourceConfig[];
   savedAnalyses: SavedAnalysisRecord[];
 }

@@ -7,6 +7,7 @@ import {
   FlaskConical,
   Home,
   Layers,
+  Link2,
   Menu,
   Package,
   Printer,
@@ -35,15 +36,18 @@ import {
 import {
   addSavedAnalysisToRepository,
   commitDatasetToRepository,
+  createDefaultGoogleSheets,
   createInitialRepositoryState,
   getActiveVersion,
   getAllExternalRecords,
   loadRepositoryState,
   mergeFindingsIntoExternalSources,
   removeExternalSourceFromRepository,
+  removeGoogleSheetSourceFromRepository,
   saveExpertAssessmentToRepository,
   saveRepositoryState,
   upsertExternalSourceInRepository,
+  upsertGoogleSheetSourceInRepository,
 } from './lib/dataRepository';
 import { searchLiveExternalAnalogs } from './lib/externalSources';
 import { normalizeMeasureUnit } from './lib/units';
@@ -51,6 +55,7 @@ import type {
   DatasetFunnelStats,
   ExpertAssessmentRecord,
   ExternalSourceConfig,
+  GoogleSheetSourceConfig,
   LaunchAnalysisResult,
   LaunchInput,
   RepositoryState,
@@ -196,6 +201,7 @@ export default function App() {
   const [currentAnalysisId, setCurrentAnalysisId] = useState<string | null>(null);
   const [selectedSku, setSelectedSku] = useState<SkuRecord | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [openAddGoogleSheetSignal, setOpenAddGoogleSheetSignal] = useState(0);
 
   const currentSavedRecord = useMemo(
     () =>
@@ -340,6 +346,19 @@ export default function App() {
 
   const handleRemoveExternalSource = (sourceId: string) => {
     setRepoState((prev) => removeExternalSourceFromRepository(prev, sourceId));
+  };
+
+  const handleUpsertGoogleSheet = (sheet: GoogleSheetSourceConfig) => {
+    setRepoState((prev) => upsertGoogleSheetSourceInRepository(prev, sheet));
+  };
+
+  const handleRemoveGoogleSheet = (sheetId: string) => {
+    setRepoState((prev) => removeGoogleSheetSourceFromRepository(prev, sheetId));
+  };
+
+  const handleOpenConnectGoogleSheet = () => {
+    setActiveTab('database');
+    setOpenAddGoogleSheetSignal((n) => n + 1);
   };
 
   const executeAnalysisForInput = async (targetInput: LaunchInput) => {
@@ -676,11 +695,19 @@ export default function App() {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
+                  onClick={handleOpenConnectGoogleSheet}
+                  className="inline-flex items-center gap-1.5 rounded bg-[#14533D] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#104231]"
+                >
+                  <Link2 className="h-3.5 w-3.5" />
+                  Подключить Google Таблицу
+                </button>
+                <button
+                  type="button"
                   onClick={() => setActiveTab('database')}
                   className="inline-flex items-center gap-1.5 rounded border border-[#14533D] bg-[#ECFDF5] px-3 py-1.5 text-xs font-semibold text-[#14533D] hover:bg-emerald-100"
                 >
                   <Database className="h-3.5 w-3.5" />
-                  Загрузить таблицу / источники
+                  База / источники
                 </button>
                 <button
                   type="button"
@@ -702,6 +729,7 @@ export default function App() {
                 externalSources={repoState.externalSources}
                 savedAnalyses={repoState.savedAnalyses}
                 onNavigate={(t) => setActiveTab(t)}
+                onConnectGoogleSheet={handleOpenConnectGoogleSheet}
               />
             )}
 
@@ -733,11 +761,15 @@ export default function App() {
                 comparisonLabel={repoState.comparisonDataset?.label ?? null}
                 comparisonCount={repoState.comparisonDataset?.rows.length ?? null}
                 externalSources={repoState.externalSources}
+                googleSheets={repoState.googleSheets || createDefaultGoogleSheets()}
+                openAddGoogleSheetSignal={openAddGoogleSheetSignal}
                 onCommitDataset={handleCommitDataset}
                 onSwitchVersion={handleSwitchVersion}
                 onClearAllInternalData={handleClearAllInternalData}
                 onUpsertExternalSource={handleUpsertExternalSource}
                 onRemoveExternalSource={handleRemoveExternalSource}
+                onUpsertGoogleSheet={handleUpsertGoogleSheet}
+                onRemoveGoogleSheet={handleRemoveGoogleSheet}
               />
             )}
 

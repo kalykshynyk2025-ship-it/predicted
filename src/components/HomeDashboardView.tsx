@@ -7,6 +7,7 @@ import {
   FlaskConical,
   Globe,
   Layers,
+  Link2,
 } from 'lucide-react';
 import {
   aggregateByCategory,
@@ -26,6 +27,7 @@ interface HomeDashboardViewProps {
   externalSources: ExternalSourceConfig[];
   savedAnalyses: SavedAnalysisRecord[];
   onNavigate: (tab: 'estimate' | 'database' | 'analytics' | 'categories' | 'history') => void;
+  onConnectGoogleSheet: () => void;
 }
 
 export function HomeDashboardView({
@@ -34,6 +36,7 @@ export function HomeDashboardView({
   externalSources,
   savedAnalyses,
   onNavigate,
+  onConnectGoogleSheet,
 }: HomeDashboardViewProps) {
   const rows = activeVersion?.rows || [];
   const topCategories = aggregateByCategory(rows).slice(0, 5);
@@ -87,6 +90,14 @@ export function HomeDashboardView({
             >
               <FlaskConical className="h-4 w-4" />
               Анализ новинки
+            </button>
+            <button
+              type="button"
+              onClick={onConnectGoogleSheet}
+              className="inline-flex items-center gap-2 rounded border border-[#14533D] bg-[#ECFDF5] px-4 py-2.5 text-xs font-semibold text-[#14533D] hover:bg-emerald-100"
+            >
+              <Link2 className="h-4 w-4" />
+              Подключить Google Таблицу
             </button>
             <button
               type="button"

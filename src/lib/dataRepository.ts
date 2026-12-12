@@ -6,6 +6,7 @@ import type {
   ExternalProductRecord,
   ExternalSourceConfig,
   ExternalSourceStatus,
+  GoogleSheetSourceConfig,
   RepositoryState,
   SaveMode,
   SavedAnalysisRecord,
@@ -13,12 +14,31 @@ import type {
 } from '../types/launch';
 import { GOOGLE_CUSTOM_SEARCH_ENDPOINT } from './externalSources';
 
+export const TEST_PRODUCTS_SHEET_ID = 'gsheet-test-products';
+export const TEST_PRODUCTS_SHEET_URL =
+  'https://docs.google.com/spreadsheets/d/1qEtNkDP3h6Gih6eIj5Ca8nloZ8gw4IMEXXiuyYz03Rs/edit?usp=drivesdk';
+
+export function createDefaultGoogleSheets(): GoogleSheetSourceConfig[] {
+  return [
+    {
+      id: TEST_PRODUCTS_SHEET_ID,
+      name: 'Тестовая база продуктов',
+      url: TEST_PRODUCTS_SHEET_URL,
+      isPreset: true,
+      status: 'ready',
+      statusMessage: 'Доступна для импорта. Выберите источник и нажмите «Импортировать».',
+      lastImportedAt: null,
+    },
+  ];
+}
+
 export function createInitialRepositoryState(): RepositoryState {
   return {
     activeVersionId: '',
     versions: [],
     comparisonDataset: null,
     externalSources: [],
+    googleSheets: createDefaultGoogleSheets(),
     savedAnalyses: [],
   };
 }
@@ -171,11 +191,28 @@ function sanitizeLoadedState(raw: Partial<RepositoryState>): RepositoryState {
     ? raw.externalSources.map(sanitizeExternalSource)
     : [];
 
+  const storedSheets = Array.isArray(raw.googleSheets) ? raw.googleSheets : [];
+  const hasPreset = storedSheets.some((g) => g.id === TEST_PRODUCTS_SHEET_ID);
+  const normalizedSheets = storedSheets.map((g) =>
+    g.id === TEST_PRODUCTS_SHEET_ID
+      ? {
+          ...g,
+          name: 'Тестовая база продуктов',
+          url: TEST_PRODUCTS_SHEET_URL,
+          isPreset: true,
+        }
+      : g
+  );
+  const googleSheets = hasPreset
+    ? normalizedSheets
+    : [...createDefaultGoogleSheets(), ...normalizedSheets];
+
   return {
     activeVersionId: validActiveId,
     versions: realVersions,
     comparisonDataset: raw.comparisonDataset || null,
     externalSources,
+    googleSheets,
     savedAnalyses: Array.isArray(raw.savedAnalyses) ? raw.savedAnalyses : [],
   };
 }
@@ -480,5 +517,30 @@ export function removeExternalSourceFromRepository(
   return {
     ...prevState,
     externalSources: prevState.externalSources.filter((s) => s.id !== sourceId),
+  };
+}
+
+export function upsertGoogleSheetSourceInRepository(
+  prevState: RepositoryState,
+  sheet: GoogleSheetSourceConfig
+): RepositoryState {
+  const existingList = prevState.googleSheets || createDefaultGoogleSheets();
+  const exists = existingList.some((g) => g.id === sheet.id);
+  return {
+    ...prevState,
+    googleSheets: exists
+      ? existingList.map((g) => (g.id === sheet.id ? sheet : g))
+      : [...existingList, sheet],
+  };
+}
+
+export function removeGoogleSheetSourceFromRepository(
+  prevState: RepositoryState,
+  sheetId: string
+): RepositoryState {
+  if (sheetId === TEST_PRODUCTS_SHEET_ID) return prevState;
+  return {
+    ...prevState,
+    googleSheets: (prevState.googleSheets || []).filter((g) => g.id !== sheetId),
   };
 }

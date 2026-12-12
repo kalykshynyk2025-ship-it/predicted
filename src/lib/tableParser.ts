@@ -125,9 +125,9 @@ const COLUMN_SYNONYMS: Record<CanonicalColumnKey, string[]> = {
     'новинка',
     'продукт',
   ],
-  category: ['category', 'cat', 'категория', 'категория товара', 'товарная категория', 'группа товаров'],
-  group: ['product_group', 'group', 'subgroup', 'товарная группа', 'группа', 'подкатегория'],
-  way: ['way', 'direction', 'path', 'путь', 'направление', 'направление / путь'],
+  category: ['sku_category_name', 'category', 'cat', 'категория', 'категория товара', 'товарная категория', 'группа товаров'],
+  group: ['sku_group_name', 'product_group', 'group', 'subgroup', 'товарная группа', 'группа', 'подкатегория'],
+  way: ['sku_way', 'way', 'direction', 'path', 'путь', 'направление', 'направление / путь'],
   price: [
     'price',
     'sale_price_90',
@@ -528,62 +528,98 @@ export async function parseMultipleSpreadsheetFiles(files: File[]): Promise<Pars
   return entries;
 }
 
-export function extractGoogleSheetInfo(rawUrl: string): { id: string; gid: string } | null {
-  const trimmed = rawUrl.trim();
-  const idMatch = trimmed.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+export function extractGoogleSheetInfo(rawUrl: string): { id: string; gid: string; cleanUrl: string } | null {
+  const cleanUrl = rawUrl.trim().replace(/\s+/g, '');
+  const idMatch = cleanUrl.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
   if (!idMatch) return null;
-  const gidMatch = trimmed.match(/[?#&]gid=(\d+)/);
-  return { id: idMatch[1], gid: gidMatch ? gidMatch[1] : '0' };
+  const gidMatch = cleanUrl.match(/[?#&]gid=(\d+)/);
+  return { id: idMatch[1], gid: gidMatch ? gidMatch[1] : '0', cleanUrl };
 }
 
-export async function fetchGoogleSheetEntry(rawUrl: string): Promise<ParsedWorkbookEntry> {
+function decodeBase64ToUint8Array(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export async function fetchGoogleSheetEntry(
+  rawUrl: string,
+  displayName?: string
+): Promise<ParsedWorkbookEntry> {
   const info = extractGoogleSheetInfo(rawUrl);
   if (!info) {
     throw new Error('Некорректная ссылка. Нужна ссылка вида https://docs.google.com/spreadsheets/d/...');
   }
 
-  const urls = [
-    `https://docs.google.com/spreadsheets/d/${info.id}/export?format=csv&gid=${info.gid}`,
-    `https://docs.google.com/spreadsheets/d/${info.id}/gviz/tq?tqx=out:csv&gid=${info.gid}`,
-  ];
-
-  let csvText = '';
-  let lastStatus = 0;
-
-  for (const url of urls) {
-    try {
-      const res = await fetch(url);
-      lastStatus = res.status;
-      if (res.ok) {
-        const text = await res.text();
-        if (text && !text.trim().startsWith('<!DOCTYPE html')) {
-          csvText = text;
-          break;
-        }
-      }
-    } catch {
-      // Try fallback endpoint
-    }
-  }
-
-  if (!csvText) {
+  let res: Response;
+  try {
+    res = await fetch('/api/google-sheets/fetch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: info.cleanUrl }),
+    });
+  } catch (err) {
     throw new Error(
-      lastStatus === 401 || lastStatus === 403
-        ? 'Нет доступа к Google Таблице. Откройте доступ «Все, у кого есть ссылка — Читатель» или скачайте .xlsx/.csv.'
-        : 'Не удалось загрузить Google Таблицу (проверьте доступ по ссылке или скачайте .xlsx/.csv).'
+      err instanceof Error
+        ? `Сетевая ошибка при обращении к серверу Google Таблиц: ${err.message}`
+        : 'Сетевая ошибка при загрузке Google Таблицы.'
     );
   }
 
-  const workbook = XLSX.read(csvText, { type: 'string', cellDates: true });
+  const rawText = await res.text();
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    throw new Error(`Сервер вернул пустой ответ (HTTP ${res.status}) при чтении Google Таблицы.`);
+  }
+  if (trimmed.startsWith('<!DOCTYPE') || trimmed.startsWith('<!doctype') || trimmed.startsWith('<html')) {
+    throw new Error(`Сервер вернул HTML-страницу вместо данных таблицы (HTTP ${res.status}).`);
+  }
+
+  let payload: {
+    ok?: boolean;
+    statusCode?: string;
+    format?: 'xlsx' | 'csv';
+    byteLength?: number;
+    base64Content?: string;
+    textContent?: string;
+    message?: string;
+  };
+  try {
+    payload = JSON.parse(trimmed) as typeof payload;
+  } catch {
+    throw new Error(`Некорректный JSON-ответ от сервера (HTTP ${res.status}).`);
+  }
+
+  if (!payload.ok) {
+    throw new Error(
+      payload.message ||
+        'Нет доступа к Google Таблице: таблица закрыта. Необходимо предоставить доступ по ссылке или настроить авторизацию Google.'
+    );
+  }
+
+  let workbook: XLSX.WorkBook;
+  if (payload.format === 'xlsx' && payload.base64Content) {
+    const bytes = decodeBase64ToUint8Array(payload.base64Content);
+    workbook = XLSX.read(bytes, { type: 'array', cellDates: true });
+  } else if (payload.textContent) {
+    workbook = XLSX.read(payload.textContent, { type: 'string', cellDates: true });
+  } else {
+    throw new Error('Google Таблица не вернула содержимого.');
+  }
+
   const sheets = buildParsedSheets(workbook);
   if (sheets.length === 0) {
-    throw new Error('В выбранной Google Таблице нет строк с данными.');
+    throw new Error('В выбранной Google Таблице нет листов с заполненными строками.');
   }
 
   return {
     id: `gsheet-${info.id}-${Date.now()}`,
-    fileName: `Google Таблица (${info.id.slice(0, 8)}…)`,
-    fileSize: csvText.length,
+    fileName: displayName?.trim() || `Google Таблица (${info.id.slice(0, 8)}…)`,
+    fileSize: payload.byteLength || payload.textContent?.length || 0,
     sourceType: 'gsheet',
     sheets,
     selectedSheetName: sheets[0].sheetName,
