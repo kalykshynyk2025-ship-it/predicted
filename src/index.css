@@ -9,8 +9,8 @@
   html,
   body {
     font-family: var(--font-sans);
-    background-color: #f6f8f7;
-    color: #132228;
+    background-color: #faf8f3;
+    color: #1f2937;
     -webkit-font-smoothing: antialiased;
   }
 }

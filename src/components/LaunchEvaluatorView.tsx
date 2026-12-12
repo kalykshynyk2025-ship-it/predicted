@@ -1,39 +1,41 @@
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import {
   AlertTriangle,
-  BookmarkPlus,
   Check,
   CheckCircle2,
+  Download,
+  FlaskConical,
   Info,
   Link2,
-  Search,
-  Sparkles,
-  Trash2,
-  TrendingDown,
+  ShieldAlert,
   TrendingUp,
 } from 'lucide-react';
 import {
-  evaluateLaunch,
   formatDec1,
   formatInt,
   formatMoney,
   formatPercent,
   formatRubles,
-  getCategories,
-  getGroupsForCategory,
-  getWaysForSelection,
-} from '../lib/predictor';
-import type { LaunchInput, ModelCoefficients, SavedScenario, Season, SkuRecord } from '../types/launch';
+  getUniqueCategories,
+  getUniqueGroups,
+  getUniqueWays,
+} from '../lib/analyticsEngine';
+import { exportRowsToXlsx } from '../lib/tableParser';
+import type {
+  LaunchAnalysisResult,
+  LaunchDecisionCode,
+  LaunchInput,
+  Season,
+  SkuRecord,
+} from '../types/launch';
 
 interface LaunchEvaluatorViewProps {
   input: LaunchInput;
   activeRows: SkuRecord[];
-  activeCoef: ModelCoefficients;
+  sourceLabel: string;
+  analysisResult: LaunchAnalysisResult | null;
   onChangeInput: (next: LaunchInput) => void;
-  savedScenarios: SavedScenario[];
-  onSaveScenario: (score: number | null, adequate: boolean) => void;
-  onLoadScenario: (scenario: SavedScenario) => void;
-  onDeleteScenario: (id: string) => void;
+  onRunAnalysis: () => void;
   onSelectSku: (sku: SkuRecord) => void;
   onCopyTestLink: () => void;
   copiedLink: boolean;
@@ -41,882 +43,814 @@ interface LaunchEvaluatorViewProps {
 
 const SEASONS: Season[] = ['зима', 'весна', 'лето', 'осень'];
 
-const INVENTED_PRESETS: Array<{ label: string; build: (cats: string[]) => Partial<LaunchInput> }> = [
-  {
-    label: 'Комбуча облепиха-имбирь',
-    build: () => ({
-      mode: 'existing',
-      name: 'Комбуча облепиха-имбирь без сахара, 330 мл',
-      conceptNote: 'Функциональный ферментированный напиток с пробиотиками на натуральном соке',
-      category: 'Напитки',
-      group: 'Лимонады в стекле, пэт',
-      way: 'Путь Напитки',
-      season: 'лето',
-      geo: 'Москва и МО',
-      stores: 240,
-      price: 165,
-      targetMarginRate: 46,
-    }),
+const DECISION_STYLES: Record<LaunchDecisionCode, { border: string; bg: string; badge: string }> = {
+  'РЕКОМЕНДУЕТСЯ ЗАПУСК': {
+    border: 'border-emerald-300',
+    bg: 'bg-emerald-50/80',
+    badge: 'bg-[#14533D] text-white',
   },
-  {
-    label: 'Протеин-пудинг фисташка',
-    build: () => ({
-      mode: 'existing',
-      name: 'Десерт творожный протеиновый «Фисташка-матча», 140 г',
-      conceptNote: '18 г белка, без добавленного сахара, короткий срок хранения 7 суток',
-      category: 'Молочная Продукция',
-      group: 'Творог мягкий',
-      way: 'Путь Молочный',
-      season: 'весна',
-      geo: 'Москва, СПб',
-      stores: 480,
-      price: 129,
-      targetMarginRate: 48,
-    }),
+  'РЕКОМЕНДУЕТСЯ ТЕСТОВЫЙ ЗАПУСК': {
+    border: 'border-emerald-200',
+    bg: 'bg-[#FAF8F3]',
+    badge: 'bg-emerald-700 text-white',
   },
-  {
-    label: 'Принципиально новый продукт',
-    build: (cats) => ({
-      mode: 'novel',
-      name: 'Адаптогенные мармеладные кубики с магнием и ромашкой, 60 г',
-      conceptNote: 'Новая ниша вечернего функционального перекуса без прямых аналогов в матрице',
-      customCategoryName: 'Функциональные нутри-снеки (новая ниша)',
-      referenceCategory: cats.includes('Сладости, кондитерские изделия')
-        ? 'Сладости, кондитерские изделия'
-        : cats[0] || '',
-      season: 'зима',
-      geo: 'Флагманские точки Москвы',
-      stores: 90,
-      price: 245,
-      targetMarginRate: 52,
-    }),
+  'НЕОБХОДИМО ИЗМЕНИТЬ ПАРАМЕТРЫ': {
+    border: 'border-amber-300',
+    bg: 'bg-amber-50/70',
+    badge: 'bg-amber-700 text-white',
   },
-];
+  'НЕ РЕКОМЕНДУЕТСЯ ЗАПУСК': {
+    border: 'border-red-300',
+    bg: 'bg-red-50/70',
+    badge: 'bg-red-700 text-white',
+  },
+  'НЕДОСТАТОЧНО ДАННЫХ ДЛЯ РЕКОМЕНДАЦИИ': {
+    border: 'border-gray-300',
+    bg: 'bg-gray-50',
+    badge: 'bg-gray-700 text-white',
+  },
+};
 
 export function LaunchEvaluatorView({
   input,
   activeRows,
-  activeCoef,
+  sourceLabel,
+  analysisResult,
   onChangeInput,
-  savedScenarios,
-  onSaveScenario,
-  onLoadScenario,
-  onDeleteScenario,
+  onRunAnalysis,
   onSelectSku,
   onCopyTestLink,
   copiedLink,
 }: LaunchEvaluatorViewProps) {
-  const [analogQuery, setAnalogQuery] = useState('');
-
-  const categories = useMemo(() => getCategories(activeRows), [activeRows]);
-  const groups = useMemo(() => getGroupsForCategory(input.category, activeRows), [input.category, activeRows]);
+  const categories = useMemo(() => getUniqueCategories(activeRows), [activeRows]);
+  const groups = useMemo(() => getUniqueGroups(activeRows, input.category), [activeRows, input.category]);
   const ways = useMemo(
-    () => getWaysForSelection(input.category, input.group, activeRows),
-    [input.category, input.group, activeRows]
+    () => getUniqueWays(activeRows, input.category, input.group),
+    [activeRows, input.category, input.group]
   );
 
-  const result = useMemo(() => evaluateLaunch(input, activeRows, activeCoef), [input, activeRows, activeCoef]);
-
-  const filteredAnalogs = useMemo(() => {
-    const q = analogQuery.trim().toLowerCase();
-    if (!q) return result.analogs;
-    return result.analogs.filter(
-      (a) =>
-        a.name.toLowerCase().includes(q) ||
-        a.group.toLowerCase().includes(q) ||
-        String(a.id).includes(q)
-    );
-  }, [result.analogs, analogQuery]);
-
   const handleCategoryChange = (category: string) => {
-    const nextGroups = getGroupsForCategory(category, activeRows);
+    const nextGroups = getUniqueGroups(activeRows, category);
     const nextGroup = nextGroups[0] || '';
-    const nextWays = getWaysForSelection(category, nextGroup, activeRows);
-    const nextWay = nextWays[0] || '';
-    onChangeInput({ ...input, category, group: nextGroup, way: nextWay });
-  };
-
-  const handleGroupChange = (group: string) => {
-    const nextWays = getWaysForSelection(input.category, group, activeRows);
-    const nextWay = nextWays.includes(input.way) ? input.way : nextWays[0] || '';
-    onChangeInput({ ...input, group, way: nextWay });
-  };
-
-  const applyPreset = (patch: Partial<LaunchInput>) => {
-    const cat = patch.category ?? input.category;
-    const validCat = categories.includes(cat) ? cat : categories[0] || '';
-    const catGroups = getGroupsForCategory(validCat, activeRows);
-    const grp = patch.group && catGroups.includes(patch.group) ? patch.group : catGroups[0] || '';
-    const grpWays = getWaysForSelection(validCat, grp, activeRows);
-    const way = patch.way && grpWays.includes(patch.way) ? patch.way : grpWays[0] || '';
-
+    const nextWays = getUniqueWays(activeRows, category, nextGroup);
     onChangeInput({
       ...input,
-      ...patch,
-      category: patch.mode === 'novel' ? '' : validCat,
-      group: patch.mode === 'novel' ? '' : grp,
-      way: patch.mode === 'novel' ? '' : way,
+      category,
+      group: nextGroup,
+      way: nextWays[0] || '',
     });
   };
 
-  const maxLogitAbs = useMemo(() => {
-    if (result.factors.length === 0) return 1;
-    return Math.max(...result.factors.map((f) => Math.abs(f.logit)), 0.5);
-  }, [result.factors]);
+  const handleGroupChange = (group: string) => {
+    const nextWays = getUniqueWays(activeRows, input.category, group);
+    onChangeInput({
+      ...input,
+      group,
+      way: nextWays.includes(input.way) ? input.way : nextWays[0] || '',
+    });
+  };
 
-  const maxTrajectoryRev = useMemo(() => {
-    return Math.max(
-      result.trajectoryAll.r90 || 0,
-      result.trajectoryPositive.r90 || 0,
-      result.trajectoryNegative.r90 || 0,
-      1
+  const handleExportReport = () => {
+    if (!analysisResult) return;
+    exportRowsToXlsx(
+      `vkuslab_analiz_${(analysisResult.inputSnapshot.name || 'novinka').slice(0, 24)}.xlsx`,
+      analysisResult.comparisonRows.map((row) => ({
+        Показатель: row.metric,
+        Новинка: row.newProductValue,
+        Медиана_аналогов: row.analogMedianValue,
+        Решение: analysisResult.decision.code,
+        База_данных: analysisResult.sourceLabel,
+      })),
+      'Отчёт_новинка'
     );
-  }, [result.trajectoryAll, result.trajectoryPositive, result.trajectoryNegative]);
+  };
 
-  const totalAbc = result.abcCounts.A + result.abcCounts.B + result.abcCounts.C;
+  const plannedMarginPct =
+    input.price > 0 && input.costPrice >= 0
+      ? ((input.price - input.costPrice) / input.price) * 100
+      : null;
 
   return (
-    <div className="space-y-4">
-      <div className="border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs leading-relaxed text-amber-950">
-        <span className="font-semibold">Важное методическое ограничение:</span> модель оценивает вероятность
-        положительного прироста выручки и количества на 61–90-й день (прокси), а не попадание в основной ассортимент
-        после 90-го дня. Для принципиально новых придуманных продуктов без аналогов ML-скоринг отключается, а решение
-        принимает продакт-менеджер по пилотному тесту.
-      </div>
+    <div className="print-full grid grid-cols-1 gap-5 lg:grid-cols-[380px_minmax(0,1fr)]">
+      <aside className="no-print border border-gray-200 bg-white p-5">
+        <div className="flex items-center justify-between gap-2 border-b border-gray-200 pb-3">
+          <div>
+            <h2 className="text-base font-semibold text-gray-900">Карточка новой новинки</h2>
+            <p className="mt-0.5 text-[11px] text-gray-500">
+              Справочники загружены из активной базы ({categories.length} кат.)
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              onChangeInput({
+                ...input,
+                name: '',
+                description: '',
+                targetAudience: '',
+                competitiveAdvantages: '',
+              })
+            }
+            className="text-xs font-medium text-[#14533D] hover:underline"
+          >
+            Очистить
+          </button>
+        </div>
 
-      <div className="print-full grid grid-cols-1 gap-5 lg:grid-cols-[355px_minmax(0,1fr)]">
-        <aside className="no-print space-y-4">
-          <div className="border border-neutral-200 bg-white p-5">
+        <form
+          className="mt-4 space-y-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            onRunAnalysis();
+          }}
+        >
+          <div>
+            <label htmlFor="nl-name" className="block text-xs font-semibold text-gray-700">
+              Название продукта *
+            </label>
+            <input
+              id="nl-name"
+              type="text"
+              required
+              value={input.name}
+              onChange={(e) => onChangeInput({ ...input, name: e.target.value })}
+              placeholder="Например: Комбуча облепиха-имбирь, 330 мл"
+              className="mt-1 w-full rounded border border-gray-300 bg-white px-3 py-2 text-xs text-gray-900 focus:border-[#14533D] focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="nl-desc" className="block text-xs font-semibold text-gray-700">
+              Описание и состав
+            </label>
+            <textarea
+              id="nl-desc"
+              rows={2}
+              value={input.description}
+              onChange={(e) => onChangeInput({ ...input, description: e.target.value })}
+              placeholder="Ключевые ингредиенты, формат, вес/объём"
+              className="mt-1 w-full rounded border border-gray-300 bg-white px-3 py-1.5 text-xs text-gray-900 focus:border-[#14533D] focus:outline-none"
+            />
+          </div>
+
+          <div className="border border-gray-200 bg-[#FAF8F3]/60 p-3">
             <div className="flex items-center justify-between gap-2">
-              <h2 className="text-base font-semibold text-neutral-900">ТЗ придуманной новинки</h2>
-              <button
-                type="button"
-                onClick={() =>
-                  onChangeInput({
-                    ...input,
-                    mode: 'novel',
-                    name: '',
-                    conceptNote: '',
-                    customCategoryName: '',
-                    stores: 80,
-                    price: 199,
-                  })
-                }
-                className="text-xs font-medium text-teal-800 hover:underline"
-              >
-                Очистить
-              </button>
-            </div>
-
-            <div className="mt-3 grid grid-cols-2 gap-1.5 rounded border border-neutral-200 bg-neutral-50 p-1">
-              <button
-                type="button"
-                onClick={() => {
-                  const fallbackCat = input.category || categories[0] || '';
-                  const nextGroups = getGroupsForCategory(fallbackCat, activeRows);
-                  const nextGrp = input.group || nextGroups[0] || '';
-                  const nextWays = getWaysForSelection(fallbackCat, nextGrp, activeRows);
-                  onChangeInput({
-                    ...input,
-                    mode: 'existing',
-                    category: fallbackCat,
-                    group: nextGrp,
-                    way: input.way || nextWays[0] || '',
-                  });
-                }}
-                className={`rounded px-2 py-1.5 text-[11px] font-semibold transition-colors ${
-                  input.mode === 'existing'
-                    ? 'bg-neutral-900 text-white'
-                    : 'text-neutral-600 hover:text-neutral-900'
-                }`}
-              >
-                С историей аналогов
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onChangeInput({
-                    ...input,
-                    mode: 'novel',
-                    referenceCategory: input.referenceCategory || input.category || categories[0] || '',
-                  })
-                }
-                className={`rounded px-2 py-1.5 text-[11px] font-semibold transition-colors ${
-                  input.mode === 'novel'
-                    ? 'bg-neutral-900 text-white'
-                    : 'text-neutral-600 hover:text-neutral-900'
-                }`}
-              >
-                Принципиально новый
-              </button>
-            </div>
-
-            <div className="mt-3">
-              <div className="flex items-center gap-1 text-[11px] font-medium text-neutral-500">
-                <Sparkles className="h-3 w-3 text-teal-700" />
-                Быстрый тест придуманного продукта:
-              </div>
-              <div className="mt-1.5 flex flex-wrap gap-1.5">
-                {INVENTED_PRESETS.map((p) => (
-                  <button
-                    key={p.label}
-                    type="button"
-                    onClick={() => applyPreset(p.build(categories))}
-                    className="rounded border border-neutral-200 bg-neutral-50 px-2 py-1 text-[11px] font-medium text-neutral-700 hover:border-teal-600 hover:bg-teal-50/40"
-                  >
-                    {p.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <form
-              className="mt-4 space-y-3"
-              onSubmit={(e) => {
-                e.preventDefault();
-              }}
-            >
-              <div>
-                <label htmlFor="tz-name" className="block text-xs font-semibold text-neutral-700">
-                  Название придуманной новинки
-                </label>
+              <span className="text-xs font-semibold text-gray-800">Категория и группа</span>
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-[#14533D]">
                 <input
-                  id="tz-name"
+                  type="checkbox"
+                  checked={input.useCustomCategory}
+                  onChange={(e) => onChangeInput({ ...input, useCustomCategory: e.target.checked })}
+                  className="accent-[#14533D]"
+                />
+                Новая категория вручную
+              </label>
+            </div>
+
+            {input.useCustomCategory ? (
+              <div className="mt-2.5 space-y-2">
+                <input
                   type="text"
-                  value={input.name}
-                  onChange={(e) => onChangeInput({ ...input, name: e.target.value })}
-                  placeholder="Введите название нового продукта"
-                  className="mt-1 w-full rounded border border-neutral-300 bg-white px-3 py-2 text-sm text-neutral-900 focus:border-teal-700 focus:outline-none"
+                  value={input.customCategory}
+                  onChange={(e) => onChangeInput({ ...input, customCategory: e.target.value })}
+                  placeholder="Введите новую категорию"
+                  className="w-full rounded border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-gray-900"
+                />
+                <input
+                  type="text"
+                  value={input.customGroup}
+                  onChange={(e) => onChangeInput({ ...input, customGroup: e.target.value })}
+                  placeholder="Введите новую товарную группу"
+                  className="w-full rounded border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-gray-900"
                 />
               </div>
-
-              <div>
-                <label htmlFor="tz-concept" className="block text-xs font-semibold text-neutral-700">
-                  Идея / УТП и состав (для подбора аналогов)
-                </label>
-                <textarea
-                  id="tz-concept"
-                  rows={2}
-                  value={input.conceptNote}
-                  onChange={(e) => onChangeInput({ ...input, conceptNote: e.target.value })}
-                  placeholder="Ключевые ингредиенты, формат упаковки, целевой сценарий"
-                  className="mt-1 w-full rounded border border-neutral-300 bg-white px-3 py-1.5 text-xs text-neutral-900 focus:border-teal-700 focus:outline-none"
-                />
-              </div>
-
-              {input.mode === 'existing' ? (
-                <>
-                  <div>
-                    <label htmlFor="tz-category" className="block text-xs font-semibold text-neutral-700">
-                      Товарная категория
-                    </label>
-                    <select
-                      id="tz-category"
-                      value={input.category}
-                      onChange={(e) => handleCategoryChange(e.target.value)}
-                      className="mt-1 w-full rounded border border-neutral-300 bg-white px-3 py-2 text-sm text-neutral-900 focus:border-teal-700 focus:outline-none"
-                    >
-                      {categories.map((cat) => (
-                        <option key={cat} value={cat}>
-                          {cat}
-                        </option>
-                      ))}
-                      <option value="">Новая / неизвестная категория</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label htmlFor="tz-group" className="block text-xs font-semibold text-neutral-700">
-                      Товарная группа
-                    </label>
-                    <select
-                      id="tz-group"
-                      value={input.group}
-                      onChange={(e) => handleGroupChange(e.target.value)}
-                      className="mt-1 w-full rounded border border-neutral-300 bg-white px-3 py-2 text-sm text-neutral-900 focus:border-teal-700 focus:outline-none"
-                    >
-                      {groups.map((grp) => (
-                        <option key={grp} value={grp}>
-                          {grp}
-                        </option>
-                      ))}
-                      <option value="">Новая / неизвестная группа</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label htmlFor="tz-way" className="block text-xs font-semibold text-neutral-700">
-                      Направление / путь
-                    </label>
-                    <select
-                      id="tz-way"
-                      value={input.way}
-                      onChange={(e) => onChangeInput({ ...input, way: e.target.value })}
-                      className="mt-1 w-full rounded border border-neutral-300 bg-white px-3 py-2 text-sm text-neutral-900 focus:border-teal-700 focus:outline-none"
-                    >
-                      {ways.map((way) => (
-                        <option key={way} value={way}>
-                          {way}
-                        </option>
-                      ))}
-                      <option value="">Неизвестное направление</option>
-                    </select>
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div>
-                    <label htmlFor="tz-custom-cat" className="block text-xs font-semibold text-neutral-700">
-                      Название новой ниши / категории
-                    </label>
-                    <input
-                      id="tz-custom-cat"
-                      type="text"
-                      value={input.customCategoryName}
-                      onChange={(e) => onChangeInput({ ...input, customCategoryName: e.target.value })}
-                      placeholder="Например, Нутри-снеки без сахара"
-                      className="mt-1 w-full rounded border border-neutral-300 bg-white px-3 py-2 text-xs text-neutral-900 focus:border-teal-700 focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="tz-ref-cat" className="block text-xs font-semibold text-neutral-700">
-                      Ближайшая категория-ориентир (для экономики)
-                    </label>
-                    <select
-                      id="tz-ref-cat"
-                      value={input.referenceCategory}
-                      onChange={(e) => onChangeInput({ ...input, referenceCategory: e.target.value })}
-                      className="mt-1 w-full rounded border border-neutral-300 bg-white px-3 py-2 text-xs text-neutral-900 focus:border-teal-700 focus:outline-none"
-                    >
-                      <option value="">Без ориентира</option>
-                      {categories.map((cat) => (
-                        <option key={cat} value={cat}>
-                          {cat}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </>
-              )}
-
-              <div className="grid grid-cols-2 gap-3">
+            ) : (
+              <div className="mt-2.5 space-y-2">
                 <div>
-                  <label htmlFor="tz-season" className="block text-xs font-semibold text-neutral-700">
-                    Сезон (план)
+                  <label htmlFor="nl-cat" className="block text-[11px] font-medium text-gray-600">
+                    Категория из базы
                   </label>
                   <select
-                    id="tz-season"
-                    value={input.season}
-                    onChange={(e) => onChangeInput({ ...input, season: e.target.value as Season })}
-                    className="mt-1 w-full rounded border border-neutral-300 bg-white px-3 py-2 text-sm text-neutral-900 focus:border-teal-700 focus:outline-none"
+                    id="nl-cat"
+                    value={input.category}
+                    onChange={(e) => handleCategoryChange(e.target.value)}
+                    className="mt-0.5 w-full rounded border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-gray-900"
                   >
-                    {SEASONS.map((s) => (
-                      <option key={s} value={s}>
-                        {s}
+                    {categories.length === 0 && <option value="">Нет категорий в базе</option>}
+                    {categories.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
                       </option>
                     ))}
                   </select>
                 </div>
 
                 <div>
-                  <label htmlFor="tz-stores" className="block text-xs font-semibold text-neutral-700">
-                    Точек (план)
+                  <label htmlFor="nl-grp" className="block text-[11px] font-medium text-gray-600">
+                    Товарная группа
                   </label>
-                  <input
-                    id="tz-stores"
-                    type="number"
-                    min={1}
-                    step={1}
-                    value={input.stores || ''}
-                    onChange={(e) => onChangeInput({ ...input, stores: Number(e.target.value) || 0 })}
-                    className="mt-1 w-full rounded border border-neutral-300 bg-white px-3 py-2 font-mono text-sm text-neutral-900 tabular-nums focus:border-teal-700 focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-3 gap-2.5">
-                <div className="col-span-1">
-                  <label htmlFor="tz-price" className="block text-xs font-semibold text-neutral-700">
-                    Цена, ₽
-                  </label>
-                  <input
-                    id="tz-price"
-                    type="number"
-                    min={0}
-                    step={1}
-                    value={input.price || ''}
-                    onChange={(e) => onChangeInput({ ...input, price: Number(e.target.value) || 0 })}
-                    className="mt-1 w-full rounded border border-neutral-300 bg-white px-2.5 py-2 font-mono text-xs text-neutral-900 tabular-nums focus:border-teal-700 focus:outline-none"
-                  />
-                </div>
-
-                <div className="col-span-1">
-                  <label htmlFor="tz-margin-plan" className="block text-xs font-semibold text-neutral-700">
-                    Маржа, %
-                  </label>
-                  <input
-                    id="tz-margin-plan"
-                    type="number"
-                    min={0}
-                    max={95}
-                    step={1}
-                    value={input.targetMarginRate || ''}
-                    onChange={(e) => onChangeInput({ ...input, targetMarginRate: Number(e.target.value) || 0 })}
-                    className="mt-1 w-full rounded border border-neutral-300 bg-white px-2.5 py-2 font-mono text-xs text-neutral-900 tabular-nums focus:border-teal-700 focus:outline-none"
-                  />
-                </div>
-
-                <div className="col-span-1">
-                  <label htmlFor="tz-geo" className="block text-xs font-semibold text-neutral-700">
-                    Регион
-                  </label>
-                  <input
-                    id="tz-geo"
-                    type="text"
-                    value={input.geo}
-                    onChange={(e) => onChangeInput({ ...input, geo: e.target.value })}
-                    placeholder="Москва"
-                    className="mt-1 w-full rounded border border-neutral-300 bg-white px-2.5 py-2 text-xs text-neutral-900 focus:border-teal-700 focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <div className="pt-2">
-                <button
-                  type="button"
-                  onClick={() => onSaveScenario(result.score, result.adequate)}
-                  className="inline-flex w-full items-center justify-center gap-2 rounded border border-teal-700 bg-teal-700 px-3 py-2 text-xs font-semibold text-white hover:bg-teal-800"
-                >
-                  <BookmarkPlus className="h-3.5 w-3.5" />
-                  Сохранить сценарий ТЗ
-                </button>
-              </div>
-            </form>
-          </div>
-
-          <div className="border border-neutral-200 bg-white p-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-neutral-600">
-                Сохранённые сценарии
-              </h3>
-              <span className="font-mono text-xs text-neutral-400 tabular-nums">{savedScenarios.length}</span>
-            </div>
-            {savedScenarios.length === 0 ? (
-              <p className="mt-2 text-xs text-neutral-500">
-                Сохраняйте варианты ТЗ, чтобы сравнивать разные придуманные продукты, охват и цены.
-              </p>
-            ) : (
-              <ul className="mt-3 divide-y divide-neutral-200">
-                {savedScenarios.map((sc) => (
-                  <li key={sc.id} className="flex items-start justify-between gap-2 py-2.5 first:pt-0 last:pb-0">
-                    <button
-                      type="button"
-                      onClick={() => onLoadScenario(sc)}
-                      className="min-w-0 flex-1 text-left hover:text-teal-800"
-                    >
-                      <div className="truncate text-xs font-semibold text-neutral-900">
-                        {sc.name || 'Без названия'}
-                      </div>
-                      <div className="mt-0.5 truncate text-[11px] text-neutral-500">
-                        {sc.mode === 'novel' ? sc.customCategoryName || 'Новая ниша' : sc.category} ·{' '}
-                        {formatInt(sc.stores)} тт · {formatRubles(sc.price)}
-                      </div>
-                    </button>
-                    <div className="flex shrink-0 items-center gap-2">
-                      <span className="font-mono text-xs font-semibold text-teal-800 tabular-nums">
-                        {sc.score == null ? 'Тест' : formatPercent(sc.score)}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => onDeleteScenario(sc.id)}
-                        className="p-1 text-neutral-400 hover:text-red-700"
-                        aria-label={`Удалить сценарий ${sc.name}`}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        </aside>
-
-        <section className="min-w-0 space-y-4">
-          <div className="border border-neutral-200 bg-white p-5">
-            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-neutral-200 pb-4">
-              <div className="min-w-0 flex-1">
-                <h2 className="text-xl font-bold text-neutral-900">
-                  {input.name.trim() || 'Новый придуманный продукт (введите название)'}
-                </h2>
-                {input.conceptNote && <p className="mt-1 text-xs text-neutral-600">{input.conceptNote}</p>}
-                <p className="mt-1 text-xs text-neutral-500 tabular-nums">
-                  План: {input.season} · {input.geo || 'география не задана'} ·{' '}
-                  {input.stores > 0 ? `${formatInt(input.stores)} тт` : 'масштаб не задан'} ·{' '}
-                  {input.price > 0 ? formatRubles(input.price) : 'цена не задана'} · Целевая маржа:{' '}
-                  {input.targetMarginRate > 0 ? `${input.targetMarginRate}%` : 'не задана'}
-                </p>
-              </div>
-              <div className="flex shrink-0 flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={onCopyTestLink}
-                  className="no-print inline-flex items-center gap-1.5 rounded border border-neutral-300 bg-white px-2.5 py-1 text-xs font-medium text-neutral-700 hover:bg-neutral-50"
-                >
-                  {copiedLink ? (
-                    <>
-                      <Check className="h-3.5 w-3.5 text-emerald-700" />
-                      Ссылка скопирована
-                    </>
-                  ) : (
-                    <>
-                      <Link2 className="h-3.5 w-3.5" />
-                      Ссылка на тест этого ТЗ
-                    </>
-                  )}
-                </button>
-                <div
-                  className={`inline-flex items-center gap-1.5 border px-2.5 py-1 text-xs font-semibold ${
-                    result.adequate
-                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                      : 'border-amber-300 bg-amber-50 text-amber-900'
-                  }`}
-                >
-                  {result.adequate ? (
-                    <CheckCircle2 className="h-3.5 w-3.5" />
-                  ) : (
-                    <AlertTriangle className="h-3.5 w-3.5" />
-                  )}
-                  {result.isNovelMode
-                    ? 'Принципиально новый продукт'
-                    : result.adequate
-                    ? 'Есть исторические аналоги'
-                    : 'Недостаточно близких аналогов'}
-                </div>
-              </div>
-            </div>
-
-            {!result.hasHistory ? (
-              <div className="mt-5 space-y-4">
-                <div className="border border-dashed border-neutral-300 bg-neutral-50 p-6 text-sm text-neutral-700">
-                  <p className="font-semibold text-neutral-900">
-                    Честный отказ модели от ML-скоринга (прямых аналогов нет)
-                  </p>
-                  <p className="mt-1.5 text-xs leading-relaxed text-neutral-600">
-                    Для принципиально нового продукта или неизвестной категории отсутствует сопоставимая история. По
-                    требованию кейса инструмент не додумывает вероятность успеха. Выберите «Ближайшую
-                    категорию-ориентир» слева, чтобы увидеть косвенные финансовые диапазоны, либо запустите ограниченный
-                    пилот на 30–120 магазинах.
-                  </p>
-                </div>
-
-                <div className="border border-neutral-200 p-4">
-                  <h3 className="text-sm font-semibold text-neutral-900">Риски и параметры пилотного запуска</h3>
-                  <ul className="mt-3 space-y-2.5">
-                    {result.risks.map((r) => (
-                      <li key={r.title} className="flex items-start gap-2 text-xs">
-                        {r.severity === 'warn' ? (
-                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" />
-                        ) : (
-                          <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-neutral-400" />
-                        )}
-                        <div>
-                          <div className="font-semibold text-neutral-800">{r.title}</div>
-                          <div className="text-[11px] leading-relaxed text-neutral-600">{r.detail}</div>
-                        </div>
-                      </li>
+                  <select
+                    id="nl-grp"
+                    value={input.group}
+                    onChange={(e) => handleGroupChange(e.target.value)}
+                    className="mt-0.5 w-full rounded border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-gray-900"
+                  >
+                    <option value="">Любая группа в категории</option>
+                    {groups.map((g) => (
+                      <option key={g} value={g}>
+                        {g}
+                      </option>
                     ))}
-                  </ul>
-                </div>
-              </div>
-            ) : (
-              <div className="mt-4 space-y-5">
-                <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-                  <div className="border border-neutral-200 bg-neutral-50/70 p-4">
-                    <div className="text-xs font-medium text-neutral-500">ML-оценка прокси (61–90 дн.)</div>
-                    <div className="mt-1.5 font-mono text-3xl font-bold text-teal-800 tabular-nums">
-                      {result.score == null ? 'Отказ' : formatPercent(result.score)}
-                    </div>
-                    <div className="mt-1.5 text-[11px] text-neutral-500">
-                      {result.isNovelMode
-                        ? 'Для новой ниши ML-вероятность не рассчитывается.'
-                        : 'Не вероятность попадания в основной ассортимент (>90 дн.).'}
-                    </div>
-                  </div>
-
-                  <div className="border border-neutral-200 bg-neutral-50/70 p-4">
-                    <div className="text-xs font-medium text-neutral-500">
-                      {result.isNovelMode ? 'Выручка ориентира (90 дн.)' : 'Медианная выручка аналогов'}
-                    </div>
-                    <div className="mt-1.5 font-mono text-2xl font-bold text-neutral-900 tabular-nums">
-                      {formatMoney(result.revenueMedian)}
-                    </div>
-                    <div className="mt-1.5 font-mono text-[11px] text-neutral-600 tabular-nums">
-                      IQR (25–75%): {formatMoney(result.revenueQ1)} — {formatMoney(result.revenueQ3)}
-                    </div>
-                  </div>
-
-                  <div className="border border-neutral-200 bg-neutral-50/70 p-4">
-                    <div className="text-xs font-medium text-neutral-500">
-                      {result.isNovelMode ? 'Маржа ориентира' : 'Медианная маржа аналогов'}
-                    </div>
-                    <div className="mt-1.5 font-mono text-2xl font-bold text-neutral-900 tabular-nums">
-                      {formatMoney(result.marginMedian)}
-                    </div>
-                    <div className="mt-1.5 font-mono text-[11px] text-neutral-600 tabular-nums">
-                      Доля маржи: {formatPercent(result.marginRateMedian)} · ABC: A {result.abcCounts.A} / B{' '}
-                      {result.abcCounts.B} / C {result.abcCounts.C}
-                    </div>
-                  </div>
+                  </select>
                 </div>
 
-                <div className="border border-neutral-200 bg-neutral-50/50 px-4 py-3 text-xs text-neutral-700">
-                  <span className="font-semibold text-neutral-900">Исторический ориентир:</span> {result.scopeLabel},{' '}
-                  <span className="font-mono tabular-nums">n={result.poolSize}</span>. Наблюдаемая доля с приростом на
-                  61–90-й день:{' '}
-                  <span className="font-mono font-semibold text-teal-800 tabular-nums">
-                    {formatPercent(result.observedTargetShare)}
-                  </span>
-                  . Значения за 90 дней — статистика прошлых запусков, а не финансовый прогноз.
-                </div>
-
-                <div className="border border-neutral-200 p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <h3 className="text-sm font-semibold text-neutral-900">
-                        Траектория выручки аналогов по окнам (медиана 30 → 60 → 90 дн.)
-                      </h3>
-                      <p className="text-xs text-neutral-500">
-                        Сравнение динамики аналогов с приростом на 61–90 дн. и без него (выборка n={result.poolSize}).
-                      </p>
-                    </div>
-                    {totalAbc > 0 && (
-                      <div className="font-mono text-[11px] text-neutral-600 tabular-nums">
-                        Класс A в пуле: {formatPercent(result.abcCounts.A / totalAbc)}
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="mt-3 grid grid-cols-1 gap-4 md:grid-cols-2">
-                    {[
-                      {
-                        title: `С приростом на 61–90 дн. (n=${result.trajectoryPositive.count})`,
-                        stats: result.trajectoryPositive,
-                        barClass: 'bg-teal-700',
-                        icon: TrendingUp,
-                        iconClass: 'text-emerald-700',
-                      },
-                      {
-                        title: `Без прироста 61–90 дн. (n=${result.trajectoryNegative.count})`,
-                        stats: result.trajectoryNegative,
-                        barClass: 'bg-amber-600',
-                        icon: TrendingDown,
-                        iconClass: 'text-amber-700',
-                      },
-                    ].map((group) => {
-                      const Icon = group.icon;
-                      return (
-                        <div key={group.title} className="border border-neutral-200 bg-neutral-50/50 p-3">
-                          <div className="flex items-center gap-1.5 text-xs font-semibold text-neutral-800">
-                            <Icon className={`h-3.5 w-3.5 ${group.iconClass}`} />
-                            {group.title}
-                          </div>
-                          {group.stats.count === 0 ? (
-                            <p className="mt-2 text-xs text-neutral-500">В выбранном пуле нет SKU этой группы.</p>
-                          ) : (
-                            <div className="mt-2.5 space-y-2">
-                              {[
-                                { label: '30 дн.', val: group.stats.r30 },
-                                { label: '60 дн.', val: group.stats.r60 },
-                                { label: '90 дн.', val: group.stats.r90 },
-                              ].map((w) => {
-                                const width = w.val == null ? 0 : Math.min(100, (w.val / maxTrajectoryRev) * 100);
-                                return (
-                                  <div key={w.label} className="grid grid-cols-[48px_1fr_80px] items-center gap-2 text-xs">
-                                    <span className="text-neutral-500">{w.label}</span>
-                                    <div className="h-2 bg-neutral-200">
-                                      <div className={`h-full ${group.barClass}`} style={{ width: `${width}%` }} />
-                                    </div>
-                                    <span className="text-right font-mono text-neutral-800 tabular-nums">
-                                      {formatMoney(w.val)}
-                                    </span>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                  <div className="border border-neutral-200 p-4">
-                    <h3 className="text-sm font-semibold text-neutral-900">Объяснение модельной оценки</h3>
-                    <p className="mt-0.5 text-[11px] text-neutral-500">
-                      Вклад признаков в логит относительно базового уровня (интерсепт{' '}
-                      <span className="font-mono tabular-nums">+{formatDec1(result.intercept)}</span>):
-                    </p>
-                    {result.factors.length === 0 ? (
-                      <p className="mt-3 text-xs text-neutral-600">
-                        {result.isNovelMode
-                          ? 'Для принципиально нового продукта модель не использует исторические коэффициенты.'
-                          : 'Оценка не рассчитана из-за малого числа точных аналогов; требуется экспертная проверка.'}
-                      </p>
-                    ) : (
-                      <div className="mt-3 space-y-3">
-                        {result.factors.map((f) => {
-                          const pos = f.logit >= 0;
-                          const widthPct = Math.min(100, (Math.abs(f.logit) / maxLogitAbs) * 100);
-                          return (
-                            <div key={f.label} className="text-xs">
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="font-medium text-neutral-800">
-                                  {f.label}: <span className="text-neutral-500">{f.valueName}</span>
-                                </span>
-                                <span
-                                  className={`font-mono font-semibold tabular-nums ${
-                                    pos ? 'text-emerald-700' : 'text-red-700'
-                                  }`}
-                                >
-                                  {pos ? '+' : ''}
-                                  {formatDec1(f.logit)}
-                                </span>
-                              </div>
-                              <div className="mt-1 h-1.5 w-full bg-neutral-100">
-                                <div
-                                  className={`h-full ${pos ? 'bg-emerald-600' : 'bg-red-600'}`}
-                                  style={{ width: `${widthPct}%` }}
-                                />
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                    <p className="mt-3 border-t border-neutral-200 pt-2 text-[11px] text-neutral-500">
-                      Коэффициенты отражают корреляции когорты и не являются причинным эффектом.
-                    </p>
-                  </div>
-
-                  <div className="border border-neutral-200 p-4">
-                    <h3 className="text-sm font-semibold text-neutral-900">Риски и недостающие данные</h3>
-                    <ul className="mt-3 space-y-2.5">
-                      {result.risks.map((r) => (
-                        <li key={r.title} className="flex items-start gap-2 text-xs">
-                          {r.severity === 'warn' ? (
-                            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" />
-                          ) : (
-                            <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-neutral-400" />
-                          )}
-                          <div>
-                            <div className="font-semibold text-neutral-800">{r.title}</div>
-                            <div className="text-[11px] leading-relaxed text-neutral-600">{r.detail}</div>
-                          </div>
-                        </li>
+                {ways.length > 0 && (
+                  <div>
+                    <label htmlFor="nl-way" className="block text-[11px] font-medium text-gray-600">
+                      Направление / путь
+                    </label>
+                    <select
+                      id="nl-way"
+                      value={input.way}
+                      onChange={(e) => onChangeInput({ ...input, way: e.target.value })}
+                      className="mt-0.5 w-full rounded border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-gray-900"
+                    >
+                      <option value="">Любое</option>
+                      {ways.map((w) => (
+                        <option key={w} value={w}>
+                          {w}
+                        </option>
                       ))}
-                    </ul>
+                    </select>
                   </div>
-                </div>
-
-                <div className="border border-neutral-200 p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <h3 className="text-sm font-semibold text-neutral-900">Похожие исторические SKU</h3>
-                      <p className="text-xs text-neutral-500">
-                        Сопоставление по группе, направлению и словам названия / концепции. Нажмите строку для траектории
-                        30/60/90 дн.
-                      </p>
-                    </div>
-                    <div className="no-print relative">
-                      <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-neutral-400" />
-                      <input
-                        type="text"
-                        value={analogQuery}
-                        onChange={(e) => setAnalogQuery(e.target.value)}
-                        placeholder="Фильтр аналогов..."
-                        className="w-48 rounded border border-neutral-300 bg-white py-1.5 pl-8 pr-2.5 text-xs focus:border-teal-700 focus:outline-none"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="mt-3 overflow-x-auto">
-                    <table className="w-full border-collapse text-left text-xs">
-                      <thead>
-                        <tr className="border-b border-neutral-200 text-[11px] font-medium text-neutral-500">
-                          <th className="py-2 pr-3">SKU</th>
-                          <th className="py-2 px-2 text-right">Выручка 90 дн.</th>
-                          <th className="py-2 px-2 text-right">Маржа</th>
-                          <th className="py-2 px-2 text-right">Рейтинг / отз.</th>
-                          <th className="py-2 px-2 text-right">Точек</th>
-                          <th className="py-2 px-2 text-center">ABC</th>
-                          <th className="py-2 pl-2 text-right">Прирост 61–90</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-neutral-200">
-                        {filteredAnalogs.map((sku) => (
-                          <tr
-                            key={sku.id}
-                            onClick={() => onSelectSku(sku)}
-                            className="cursor-pointer transition-colors hover:bg-teal-50/50"
-                          >
-                            <td className="min-w-[210px] py-2.5 pr-3">
-                              <div className="font-medium text-neutral-900">{sku.name}</div>
-                              <div className="font-mono text-[11px] text-neutral-500 tabular-nums">
-                                SKU {sku.id} · {sku.group}
-                              </div>
-                            </td>
-                            <td className="whitespace-nowrap py-2.5 px-2 text-right font-mono font-medium text-neutral-900 tabular-nums">
-                              {formatMoney(sku.revenue)}
-                            </td>
-                            <td className="whitespace-nowrap py-2.5 px-2 text-right font-mono text-neutral-700 tabular-nums">
-                              {formatPercent(sku.rate)}
-                            </td>
-                            <td className="whitespace-nowrap py-2.5 px-2 text-right font-mono text-neutral-700 tabular-nums">
-                              {sku.rating == null ? '—' : formatDec1(sku.rating)} / {formatInt(sku.reviews)}
-                            </td>
-                            <td className="whitespace-nowrap py-2.5 px-2 text-right font-mono text-neutral-700 tabular-nums">
-                              {formatInt(sku.stores)}
-                            </td>
-                            <td className="py-2.5 px-2 text-center font-mono font-semibold text-neutral-800">
-                              {sku.abc}
-                            </td>
-                            <td className="whitespace-nowrap py-2.5 pl-2 text-right font-semibold">
-                              <span className={sku.target === 1 ? 'text-emerald-700' : 'text-amber-700'}>
-                                {sku.target === 1 ? 'Есть' : 'Нет'}
-                              </span>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-
-                <div
-                  className={`border p-4 text-xs ${
-                    result.recommendation.tier === 'high'
-                      ? 'border-emerald-200 bg-emerald-50/50'
-                      : result.recommendation.tier === 'medium'
-                      ? 'border-amber-200 bg-amber-50/50'
-                      : 'border-neutral-200 bg-neutral-50'
-                  }`}
-                >
-                  <div className="font-semibold text-neutral-900">
-                    Рекомендуемый следующий шаг (правило MVP): {result.recommendation.headline}
-                  </div>
-                  <p className="mt-1 text-neutral-700">{result.recommendation.action}</p>
-                  <p className="mt-2 text-[11px] text-neutral-500">
-                    Размер группы: {result.groupSize} · категория: {result.categorySize}. Пороги 45% / 70%
-                    демонстрационные и требуют калибровки под целевую бизнес-метрику.
-                  </p>
-                </div>
+                )}
               </div>
             )}
           </div>
-        </section>
-      </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label htmlFor="nl-price" className="block text-xs font-semibold text-gray-700">
+                Планируемая цена, ₽
+              </label>
+              <input
+                id="nl-price"
+                type="number"
+                min={0}
+                step="0.01"
+                value={input.price || ''}
+                onChange={(e) => onChangeInput({ ...input, price: Number(e.target.value) || 0 })}
+                className="mt-1 w-full rounded border border-gray-300 bg-white px-2.5 py-1.5 font-mono text-xs text-gray-900 tabular-nums"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="nl-cost" className="block text-xs font-semibold text-gray-700">
+                Себестоимость, ₽
+              </label>
+              <input
+                id="nl-cost"
+                type="number"
+                min={0}
+                step="0.01"
+                value={input.costPrice || ''}
+                onChange={(e) => onChangeInput({ ...input, costPrice: Number(e.target.value) || 0 })}
+                className="mt-1 w-full rounded border border-gray-300 bg-white px-2.5 py-1.5 font-mono text-xs text-gray-900 tabular-nums"
+              />
+            </div>
+          </div>
+
+          {plannedMarginPct !== null && (
+            <div className="font-mono text-[11px] text-gray-600 tabular-nums">
+              Расчётная маржинальность единицы:{' '}
+              <span className={`font-semibold ${plannedMarginPct >= 28 ? 'text-[#14533D]' : 'text-amber-700'}`}>
+                {formatDec1(plannedMarginPct)}%
+              </span>
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label htmlFor="nl-season" className="block text-xs font-semibold text-gray-700">
+                Сезон запуска
+              </label>
+              <select
+                id="nl-season"
+                value={input.season}
+                onChange={(e) => onChangeInput({ ...input, season: e.target.value as Season })}
+                className="mt-1 w-full rounded border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-gray-900"
+              >
+                {SEASONS.map((s) => (
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="nl-date" className="block text-xs font-semibold text-gray-700">
+                План. дата запуска
+              </label>
+              <input
+                id="nl-date"
+                type="date"
+                value={input.plannedLaunchDate}
+                onChange={(e) => onChangeInput({ ...input, plannedLaunchDate: e.target.value })}
+                className="mt-1 w-full rounded border border-gray-300 bg-white px-2.5 py-1.5 font-mono text-xs text-gray-900"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label htmlFor="nl-stores" className="block text-xs font-semibold text-gray-700">
+                План. магазинов
+              </label>
+              <input
+                id="nl-stores"
+                type="number"
+                min={1}
+                step={1}
+                value={input.stores || ''}
+                onChange={(e) => onChangeInput({ ...input, stores: Number(e.target.value) || 0 })}
+                className="mt-1 w-full rounded border border-gray-300 bg-white px-2.5 py-1.5 font-mono text-xs text-gray-900 tabular-nums"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="nl-geo" className="block text-xs font-semibold text-gray-700">
+                Регион
+              </label>
+              <input
+                id="nl-geo"
+                type="text"
+                value={input.geo}
+                onChange={(e) => onChangeInput({ ...input, geo: e.target.value })}
+                placeholder="Москва и МО"
+                className="mt-1 w-full rounded border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-gray-900"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor="nl-aud" className="block text-xs font-semibold text-gray-700">
+              Целевая аудитория
+            </label>
+            <input
+              id="nl-aud"
+              type="text"
+              value={input.targetAudience}
+              onChange={(e) => onChangeInput({ ...input, targetAudience: e.target.value })}
+              placeholder="Например: сторонники ЗОЖ, семьи с детьми"
+              className="mt-1 w-full rounded border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-gray-900"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="nl-adv" className="block text-xs font-semibold text-gray-700">
+              Конкурентные преимущества
+            </label>
+            <input
+              id="nl-adv"
+              type="text"
+              value={input.competitiveAdvantages}
+              onChange={(e) => onChangeInput({ ...input, competitiveAdvantages: e.target.value })}
+              placeholder="Например: без сахара, чистый состав, локальный фермер"
+              className="mt-1 w-full rounded border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-gray-900"
+            />
+          </div>
+
+          <button
+            type="submit"
+            className="mt-2 inline-flex w-full items-center justify-center gap-2 rounded bg-[#14533D] px-4 py-2.5 text-xs font-bold tracking-wide text-white hover:bg-[#104231]"
+          >
+            <FlaskConical className="h-4 w-4" />
+            ПРОАНАЛИЗИРОВАТЬ НОВИНКУ
+          </button>
+        </form>
+      </aside>
+
+      <section className="min-w-0 space-y-4">
+        {!analysisResult ? (
+          <div className="border border-dashed border-gray-300 bg-white p-10 text-center">
+            <FlaskConical className="mx-auto h-8 w-8 text-[#14533D]" />
+            <h3 className="mt-3 text-base font-semibold text-gray-900">Готово к анализу новинки</h3>
+            <p className="mx-auto mt-1.5 max-w-md text-xs text-gray-600">
+              Заполните параметры слева и нажмите «ПРОАНАЛИЗИРОВАТЬ НОВИНКУ». Все расчёты будут выполнены строго по
+              текущей загруженной базе ({sourceLabel}).
+            </p>
+            <button
+              type="button"
+              onClick={onRunAnalysis}
+              className="mt-4 inline-flex items-center gap-2 rounded bg-[#14533D] px-4 py-2 text-xs font-semibold text-white hover:bg-[#104231]"
+            >
+              Запустить анализ по текущим параметрам
+            </button>
+          </div>
+        ) : (
+          <>
+            {/* Top summary & sufficiency indicator */}
+            <div className="border border-gray-200 bg-white p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-gray-200 pb-4">
+                <div>
+                  <div className="text-[11px] font-medium text-gray-500">
+                    Источник данных: {analysisResult.sourceLabel} · Проанализировано{' '}
+                    {new Date(analysisResult.analyzedAt).toLocaleString('ru-RU')}
+                  </div>
+                  <h2 className="mt-1 text-xl font-bold text-gray-900">
+                    {analysisResult.inputSnapshot.name || 'Новая позиция'}
+                  </h2>
+                  <p className="mt-1 text-xs text-gray-600 tabular-nums">
+                    {analysisResult.categoryAnalysis.categoryName} · {analysisResult.inputSnapshot.season} ·{' '}
+                    {formatInt(analysisResult.inputSnapshot.stores)} тт ·{' '}
+                    {formatRubles(analysisResult.inputSnapshot.price)} (себест.{' '}
+                    {formatRubles(analysisResult.inputSnapshot.costPrice)})
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <div
+                    className={`border px-2.5 py-1 text-xs font-semibold ${
+                      analysisResult.sufficiency === 'Достаточно данных'
+                        ? 'border-emerald-300 bg-emerald-50 text-emerald-900'
+                        : analysisResult.sufficiency === 'Ограниченная выборка'
+                        ? 'border-amber-300 bg-amber-50 text-amber-900'
+                        : 'border-red-300 bg-red-50 text-red-900'
+                    }`}
+                  >
+                    Достаточность: {analysisResult.sufficiency}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onCopyTestLink}
+                    className="no-print inline-flex items-center gap-1 rounded border border-gray-300 bg-white px-2.5 py-1 text-xs font-medium text-gray-700 hover:bg-[#FAF8F3]"
+                  >
+                    {copiedLink ? <Check className="h-3.5 w-3.5 text-emerald-700" /> : <Link2 className="h-3.5 w-3.5" />}
+                    {copiedLink ? 'Скопировано' : 'Ссылка'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExportReport}
+                    className="no-print inline-flex items-center gap-1 rounded border border-gray-300 bg-white px-2.5 py-1 text-xs font-medium text-gray-700 hover:bg-[#FAF8F3]"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Экспорт
+                  </button>
+                </div>
+              </div>
+
+              {/* 7.5 Final Decision Banner */}
+              {(() => {
+                const st = DECISION_STYLES[analysisResult.decision.code];
+                return (
+                  <div className={`mt-4 border p-4 ${st.border} ${st.bg}`}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className={`px-2.5 py-1 text-xs font-bold tracking-wide ${st.badge}`}>
+                        РЕШЕНИЕ: {analysisResult.decision.code}
+                      </span>
+                      <span className="text-[11px] text-gray-600">{analysisResult.sufficiencyDetail}</span>
+                    </div>
+
+                    {analysisResult.decision.contradictions.length > 0 && (
+                      <div className="mt-3 border border-amber-300 bg-white/80 p-2.5 text-xs text-amber-950">
+                        {analysisResult.decision.contradictions.map((c) => (
+                          <div key={c} className="font-medium">
+                            {c}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="mt-3 grid grid-cols-1 gap-4 md:grid-cols-3">
+                      <div>
+                        <div className="text-xs font-bold text-gray-900">Почему:</div>
+                        <ul className="mt-1.5 space-y-1 text-xs text-gray-700">
+                          {analysisResult.decision.why.map((w) => (
+                            <li key={w} className="flex items-start gap-1.5">
+                              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#14533D]" />
+                              <span>{w}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+
+                      <div>
+                        <div className="text-xs font-bold text-gray-900">Риски:</div>
+                        {analysisResult.decision.risks.length === 0 ? (
+                          <p className="mt-1.5 text-xs text-gray-600">Критических рисков по базе не выявлено.</p>
+                        ) : (
+                          <ul className="mt-1.5 space-y-1 text-xs text-gray-700">
+                            {analysisResult.decision.risks.slice(0, 4).map((r) => (
+                              <li key={r} className="flex items-start gap-1.5">
+                                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" />
+                                <span>{r}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+
+                      <div>
+                        <div className="text-xs font-bold text-gray-900">Рекомендации:</div>
+                        <ul className="mt-1.5 space-y-1 text-xs text-gray-700">
+                          {analysisResult.decision.recommendations.map((rec) => (
+                            <li key={rec} className="flex items-start gap-1.5">
+                              <TrendingUp className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#14533D]" />
+                              <span>{rec}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+
+            {/* 7.1 Category Analysis + 7.3 Forecast with Ranges */}
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              <div className="border border-gray-200 bg-white p-5">
+                <h3 className="text-sm font-semibold text-gray-900">
+                  Анализ категории «{analysisResult.categoryAnalysis.categoryName}»
+                </h3>
+                {!analysisResult.categoryAnalysis.existsInDb ? (
+                  <div className="mt-3 border border-dashed border-gray-300 bg-[#FAF8F3] p-4 text-xs text-gray-600">
+                    Категория отсутствует в загруженной базе данных. Выдуманные показатели не подставляются.
+                  </div>
+                ) : (
+                  <div className="mt-3 grid grid-cols-2 gap-3 text-xs">
+                    <div className="border border-gray-200 bg-[#FAF8F3]/60 p-3">
+                      <div className="text-[11px] text-gray-500">Медианная выручка</div>
+                      <div className="mt-0.5 font-mono text-base font-bold text-gray-900 tabular-nums">
+                        {formatMoney(analysisResult.categoryAnalysis.medianRevenue)}
+                      </div>
+                    </div>
+                    <div className="border border-gray-200 bg-[#FAF8F3]/60 p-3">
+                      <div className="text-[11px] text-gray-500">Средние продажи</div>
+                      <div className="mt-0.5 font-mono text-base font-bold text-gray-900 tabular-nums">
+                        {formatInt(analysisResult.categoryAnalysis.meanQuantity)} шт.
+                      </div>
+                    </div>
+                    <div className="border border-gray-200 bg-[#FAF8F3]/60 p-3">
+                      <div className="text-[11px] text-gray-500">Медианная маржинальность</div>
+                      <div className="mt-0.5 font-mono text-base font-bold text-[#14533D] tabular-nums">
+                        {formatPercent(analysisResult.categoryAnalysis.medianMarginRate)}
+                      </div>
+                    </div>
+                    <div className="border border-gray-200 bg-[#FAF8F3]/60 p-3">
+                      <div className="text-[11px] text-gray-500">Медианная цена</div>
+                      <div className="mt-0.5 font-mono text-base font-bold text-gray-900 tabular-nums">
+                        {formatRubles(analysisResult.categoryAnalysis.medianPrice)}
+                      </div>
+                    </div>
+                    <div className="border border-gray-200 bg-[#FAF8F3]/60 p-3">
+                      <div className="text-[11px] text-gray-500">Успешные / слабые запуски</div>
+                      <div className="mt-0.5 font-mono text-sm font-semibold text-gray-900 tabular-nums">
+                        {analysisResult.categoryAnalysis.successfulCount} / {analysisResult.categoryAnalysis.weakCount}{' '}
+                        <span className="font-normal text-gray-500">
+                          (из {analysisResult.categoryAnalysis.historicalCount})
+                        </span>
+                      </div>
+                    </div>
+                    <div className="border border-gray-200 bg-[#FAF8F3]/60 p-3">
+                      <div className="text-[11px] text-gray-500">Уровень конкуренции</div>
+                      <div className="mt-0.5 text-sm font-semibold text-gray-900">
+                        {analysisResult.categoryAnalysis.competitionLevel} ({analysisResult.categoryAnalysis.groupCount}{' '}
+                        гр.)
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="border border-gray-200 bg-white p-5">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-semibold text-gray-900">Прогнозные диапазоны (P25 — P75)</h3>
+                    <p className="mt-0.5 text-[11px] text-gray-500">{analysisResult.forecast.methodLabel}</p>
+                  </div>
+                  {analysisResult.forecast.mlProxyScore !== null && (
+                    <div className="border border-emerald-200 bg-emerald-50 px-2 py-1 text-right">
+                      <div className="text-[10px] text-emerald-800">ML-ориентир роста</div>
+                      <div className="font-mono text-sm font-bold text-[#14533D] tabular-nums">
+                        {formatPercent(analysisResult.forecast.mlProxyScore)}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="mt-3 space-y-2 text-xs">
+                  {[
+                    {
+                      label: 'Выручка 30 дней',
+                      est: analysisResult.forecast.expectedRevenue30,
+                      fmt: formatMoney,
+                    },
+                    {
+                      label: 'Выручка 60 дней',
+                      est: analysisResult.forecast.expectedRevenue60,
+                      fmt: formatMoney,
+                    },
+                    {
+                      label: 'Выручка 90 дней',
+                      est: analysisResult.forecast.expectedRevenue90,
+                      fmt: formatMoney,
+                    },
+                    {
+                      label: 'Количество продаж (90 дн.)',
+                      est: analysisResult.forecast.expectedQuantity,
+                      fmt: (v: number | null) => (v == null ? '—' : `${formatInt(v)} шт.`),
+                    },
+                    {
+                      label: 'Ожидаемая валовая прибыль',
+                      est: analysisResult.forecast.expectedGrossProfit,
+                      fmt: formatMoney,
+                    },
+                  ].map((item) => (
+                    <div
+                      key={item.label}
+                      className="flex items-center justify-between gap-2 border-b border-gray-100 py-1.5"
+                    >
+                      <span className="text-gray-700">{item.label}</span>
+                      <span className="font-mono font-semibold text-gray-900 tabular-nums">
+                        {item.est.median == null
+                          ? 'Нет данных'
+                          : `${item.fmt(item.est.low)} — ${item.fmt(item.est.high)} (мед. ${item.fmt(
+                              item.est.median
+                            )})`}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* 8. Comparison with historical analogs */}
+            <div className="border border-gray-200 bg-white p-5">
+              <h3 className="text-sm font-semibold text-gray-900">Сравнение с историческими продуктами</h3>
+              <p className="mt-0.5 text-xs text-gray-500">
+                Сопоставление параметров новой позиции с медианой исторических аналогов из активной базы.
+              </p>
+
+              <div className="mt-4 grid grid-cols-1 gap-5 lg:grid-cols-2">
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-gray-200 text-[11px] font-medium text-gray-500">
+                        <th className="py-2 pr-3">Показатель</th>
+                        <th className="py-2 px-3 text-right">Новинка</th>
+                        <th className="py-2 pl-3 text-right">Медиана аналогов</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-200">
+                      {analysisResult.comparisonRows.map((r) => (
+                        <tr key={r.metric}>
+                          <td className="py-2.5 pr-3 font-medium text-gray-800">{r.metric}</td>
+                          <td className="py-2.5 px-3 text-right font-mono font-semibold text-[#14533D] tabular-nums">
+                            {r.newProductValue}
+                          </td>
+                          <td className="py-2.5 pl-3 text-right font-mono text-gray-700 tabular-nums">
+                            {r.analogMedianValue}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="space-y-3 border border-gray-200 bg-[#FAF8F3]/60 p-4">
+                  <div className="text-xs font-semibold text-gray-800">График сравнения: Новинка vs Аналоги</div>
+                  {analysisResult.comparisonRows.map((r) => {
+                    const maxV = Math.max(r.newNumeric || 0, r.analogNumeric || 0, 1);
+                    const newPct = r.newNumeric !== null ? Math.min(100, (Math.max(0, r.newNumeric) / maxV) * 100) : 0;
+                    const anaPct =
+                      r.analogNumeric !== null ? Math.min(100, (Math.max(0, r.analogNumeric) / maxV) * 100) : 0;
+                    return (
+                      <div key={r.metric} className="space-y-1 text-[11px]">
+                        <div className="font-medium text-gray-700">{r.metric}</div>
+                        <div className="grid grid-cols-[75px_1fr] items-center gap-2">
+                          <span className="text-gray-500">Новинка</span>
+                          <div className="h-2 bg-gray-200">
+                            <div className="h-full bg-[#14533D]" style={{ width: `${newPct}%` }} />
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-[75px_1fr] items-center gap-2">
+                          <span className="text-gray-500">Аналоги</span>
+                          <div className="h-2 bg-gray-200">
+                            <div className="h-full bg-gray-500" style={{ width: `${anaPct}%` }} />
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {/* 7.4 Full risk checklist */}
+            <div className="border border-gray-200 bg-white p-5">
+              <div className="flex items-center gap-2 text-sm font-semibold text-gray-900">
+                <ShieldAlert className="h-4 w-4 text-[#14533D]" />
+                Аудит рисков ({analysisResult.risks.length})
+              </div>
+              {analysisResult.risks.length === 0 ? (
+                <p className="mt-2 text-xs text-emerald-800">
+                  По всем 8 критериям проверки критических отклонений не обнаружено.
+                </p>
+              ) : (
+                <div className="mt-3 grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                  {analysisResult.risks.map((r) => (
+                    <div key={r.code} className="flex items-start gap-2 border border-gray-200 bg-[#FAF8F3]/50 p-3 text-xs">
+                      {r.severity === 'high' ? (
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-700" />
+                      ) : r.severity === 'warn' ? (
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                      ) : (
+                        <Info className="mt-0.5 h-4 w-4 shrink-0 text-gray-500" />
+                      )}
+                      <div>
+                        <div className="font-semibold text-gray-900">{r.title}</div>
+                        <div className="mt-0.5 text-[11px] text-gray-600">{r.detail}</div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* 7.2 Real Historical Analogs (up to 10) */}
+            <div className="border border-gray-200 bg-white p-5">
+              <h3 className="text-sm font-semibold text-gray-900">
+                Найденные исторические аналоги ({analysisResult.analogs.length} из 10)
+              </h3>
+              <p className="mt-0.5 text-xs text-gray-500">
+                Реальные товары из активной базы данных с учётом категории, группы, цены, себестоимости, сезона,
+                описания и масштаба. Нажмите строку для подробной траектории.
+              </p>
+
+              {analysisResult.analogs.length === 0 ? (
+                <div className="mt-3 border border-dashed border-gray-300 bg-[#FAF8F3] p-6 text-center text-xs text-gray-600">
+                  Подходящих исторических аналогов в текущей загруженной базе не найдено.
+                </div>
+              ) : (
+                <div className="mt-3 overflow-x-auto">
+                  <table className="w-full border-collapse text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-gray-200 text-[11px] font-medium text-gray-500">
+                        <th className="py-2 pr-3">Товар из базы / совпадения</th>
+                        <th className="py-2 px-2 text-right">Цена</th>
+                        <th className="py-2 px-2 text-right">Выручка 90 дн.</th>
+                        <th className="py-2 px-2 text-right">Продажи</th>
+                        <th className="py-2 px-2 text-right">Маржа %</th>
+                        <th className="py-2 px-2 text-right">Точек</th>
+                        <th className="py-2 pl-2 text-right">Сходство</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-200">
+                      {analysisResult.analogs.map((sku) => (
+                        <tr
+                          key={sku.id}
+                          onClick={() => onSelectSku(sku)}
+                          className="cursor-pointer transition-colors hover:bg-emerald-50/50"
+                        >
+                          <td className="min-w-[220px] py-2.5 pr-3">
+                            <div className="font-semibold text-gray-900">{sku.name}</div>
+                            <div className="text-[11px] text-gray-500">
+                              {sku.category} · {sku.group} ·{' '}
+                              <span className="text-[#14533D]">
+                                {sku.matchReasons.join(', ') || 'общий ориентир'}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="whitespace-nowrap py-2.5 px-2 text-right font-mono text-gray-700 tabular-nums">
+                            {formatRubles(sku.price)}
+                          </td>
+                          <td className="whitespace-nowrap py-2.5 px-2 text-right font-mono font-semibold text-gray-900 tabular-nums">
+                            {formatMoney(sku.revenue)}
+                          </td>
+                          <td className="whitespace-nowrap py-2.5 px-2 text-right font-mono text-gray-700 tabular-nums">
+                            {formatInt(sku.quantity)} шт.
+                          </td>
+                          <td className="whitespace-nowrap py-2.5 px-2 text-right font-mono text-gray-700 tabular-nums">
+                            {formatPercent(sku.rate)}
+                          </td>
+                          <td className="whitespace-nowrap py-2.5 px-2 text-right font-mono text-gray-700 tabular-nums">
+                            {formatInt(sku.stores)}
+                          </td>
+                          <td className="whitespace-nowrap py-2.5 pl-2 text-right font-mono font-semibold text-[#14533D] tabular-nums">
+                            {formatDec1(sku.similarityScore)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </>
+        )}
+      </section>
     </div>
   );
 }
